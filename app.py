@@ -15,7 +15,7 @@ from flask import Flask, Response, abort, jsonify, render_template, request, sen
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server
 
-from jobs import APP_DIR, Jobs, source_signature
+from jobs import APP_DIR, Jobs
 from model_setup import ModelDownload
 from workflow import redact
 
@@ -124,7 +124,7 @@ def create_app(server):
             command = [sys.executable, str(APP_DIR / "desktop.py"), kind]
         with picker_lock:
             result = subprocess.run(
-                command, capture_output=True, encoding="utf-8", errors="replace",
+                command, capture_output=True, encoding="utf-8", errors="replace", check=False,
                 env={**os.environ, "PYTHONUTF8": "1"}, timeout=300, **run_hidden_options(),
             )
         if result.returncode:
@@ -170,16 +170,8 @@ def create_app(server):
     @app.get("/api/jobs/<job_id>/translated")
     def download(job_id):
         kind = request.path.rsplit("/", 1)[1]
-        with jobs.lock:
-            job = jobs.get(job_id)
-            if kind == "alignment":
-                name, content_type = "alignment.json", "application/json"
-            else:
-                name = job["outputs"].get(kind)
-                content_type = "text/plain; charset=utf-8"
-                if not name:
-                    abort(404, "Output does not exist yet.")
-            contents = (jobs.path(job) / name).read_bytes()
+        name, contents = jobs.output(job_id, kind)
+        content_type = "application/json" if kind == "alignment" else "text/plain; charset=utf-8"
         return send_file(BytesIO(contents), as_attachment=True, download_name=name, mimetype=content_type)
 
     @app.get("/api/jobs/<job_id>/cue/<int:number>")
@@ -193,20 +185,10 @@ def create_app(server):
     @app.get("/api/jobs/<job_id>/cue/<int:number>/frame/<any(before,during,after):slot>")
     def frame(job_id, number, slot):
         cue = jobs.cue(job_id, number)
-        with jobs.lock:
-            job = jobs.get(job_id)
-            video = Path(job["video"])
-            if source_signature(video) != job["signature"]:
-                abort(400, "The source file changed. Start a new job to review it.")
-        timestamp = f"{cue['frames'][slot] / 1000:.3f}"
-        result = subprocess.run(
-            ["ffmpeg", "-nostdin", "-v", "error", "-ss", timestamp, "-i", str(video), "-map", "0:v:0",
-             "-frames:v", "1", "-vf", "scale='min(960,iw)':-2", "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "-"],
-            capture_output=True, timeout=12, **run_hidden_options(),
-        )
-        if not result.stdout or result.returncode:
+        image = jobs.scene_frame(job_id, cue["frames"][slot])
+        if not image:
             abort(404, "No video frame is available here.")
-        return Response(result.stdout, mimetype="image/jpeg")
+        return Response(image, mimetype="image/jpeg")
 
     return app
 
@@ -236,7 +218,7 @@ class Server:
         self.http.server_close()
 
 
-def main():
+def main(*, desktop=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
     installed = bool(getattr(sys, "frozen", False))
@@ -248,19 +230,21 @@ def main():
     parser.add_argument("--data", type=Path, default=Path(os.environ.get("SUBTITLE_WORKBENCH_DATA", default_data)))
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
-    with data_lock(args.data), Server(("127.0.0.1", args.port), Jobs(args.data)) as server:
-        if installed and not args.no_browser:
-            from desktop import show
-            show(server)
-            return
-        print(f"Subtitle Workbench is running at {server.url}", flush=True)
-        if not args.no_browser:
-            threading.Thread(target=webbrowser.open, args=(server.url,), daemon=True).start()
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            server.jobs.stop()
-            server.model_download.stop()
+    with data_lock(args.data):
+        jobs = Jobs(args.data)
+        if (installed or desktop) and not args.no_browser:
+            from native_window import show
+
+            return show(jobs, ModelDownload(jobs.root))
+        with Server(("127.0.0.1", args.port), jobs) as server:
+            print(f"Subtitle Workbench is running at {server.url}", flush=True)
+            if not args.no_browser:
+                threading.Thread(target=webbrowser.open, args=(server.url,), daemon=True).start()
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                jobs.stop()
+                server.model_download.stop()
 
 
 if __name__ == "__main__":

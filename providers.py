@@ -2,15 +2,39 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
 import inspect
 import json
 import math
 import os
 import subprocess
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 SUPPORTED_PROVIDERS = ("codex", "claude", "opencode", "custom")
+
+
+def available_models(provider: str) -> tuple[str, ...]:
+    """Return model IDs advertised by the installed translation CLI."""
+    if provider == "claude":
+        return ("sonnet", "haiku", "opus")
+    commands = {"codex": ["codex", "debug", "models"], "opencode": ["opencode", "models"]}
+    if provider not in commands:
+        return ()
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    try:
+        result = subprocess.run(commands[provider], capture_output=True, check=True, encoding="utf-8", timeout=8, **options)
+        if provider == "opencode":
+            return tuple(line for line in map(str.strip, result.stdout.splitlines()) if "/" in line and not any(char.isspace() for char in line))
+        payload = json.loads(result.stdout)
+        models = payload.get("models", []) if isinstance(payload, dict) else []
+        if not isinstance(models, list):
+            return ()
+        return tuple(
+            model["slug"] for model in models
+            if isinstance(model, dict) and model.get("visibility") == "list" and isinstance(model.get("slug"), str)
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ()
 
 _STANDARD_USAGE_KEYS = (
     ("input_tokens", "input_tokens"),
@@ -44,6 +68,10 @@ class ProviderError(RuntimeError):
     def __init__(self, message: str, *, usage: Mapping[str, Any] | None = None) -> None:
         super().__init__(message)
         self.usage: dict[str, Any] = dict(usage) if usage else {}
+
+
+class ReportedProviderError(ProviderError):
+    """An error message returned in a provider's structured response."""
 
 
 def _is_number(value: Any) -> bool:
@@ -346,7 +374,7 @@ def _parse_claude_events(events: Iterator[Any] | Sequence[Any], usage: dict[str,
             isinstance(subtype, str) and subtype.startswith("error")
         ):
             msg = _extract_error_message(event, "Claude returned an error response")
-            raise ProviderError(msg, usage=usage)
+            raise ReportedProviderError(msg, usage=usage)
 
         if event_type == "result" or "result" in event:
             raw_result = event.get("result")
@@ -594,6 +622,8 @@ def translate(
         if parse and partial:
             try:
                 _, exc.usage = parse(partial)
+            except ReportedProviderError as parsed_error:
+                raise parsed_error from exc
             except ProviderError as parsed_error:
                 exc.usage = parsed_error.usage
         raise

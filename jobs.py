@@ -7,6 +7,7 @@ import queue
 import re
 import shutil
 import statistics
+import subprocess
 import threading
 import time
 import uuid
@@ -16,11 +17,23 @@ from pathlib import Path
 import media
 import providers
 from workflow import (
-    CHUNK_SIZE, Paused, batch_prompt, compare_burned, copy_beside_video, glossary_for,
-    name_warnings, normalize_cues, read_json, redact, run_command, save_json, srt_text,
-    usage_summary, validate_translation, write_text,
+    CHUNK_SIZE,
+    Paused,
+    batch_prompt,
+    compare_burned,
+    copy_beside_video,
+    glossary_for,
+    name_warnings,
+    normalize_cues,
+    read_json,
+    redact,
+    run_command,
+    save_json,
+    srt_text,
+    usage_summary,
+    validate_translation,
+    write_text,
 )
-
 
 APP_DIR = Path(__file__).resolve().parent
 WORKSPACE = APP_DIR.parent
@@ -213,6 +226,14 @@ class Jobs:
             )
             return {"jobs": len(self.jobs), "attempts_count": len(attempts), "usage": usage_summary(attempts)}
 
+    def output(self, job_id, kind):
+        with self.lock:
+            job = self.get(job_id)
+            name = "alignment.json" if kind == "alignment" else job["outputs"].get(kind)
+            if not name:
+                raise FileNotFoundError("Output does not exist yet.")
+            return name, (self.path(job) / name).read_bytes()
+
     def cue(self, job_id, number):
         with self.lock:
             job = self.get(job_id)
@@ -235,6 +256,21 @@ class Jobs:
             }
             return {**cue, "before": before, "after": after, "translated": translated,
                     "editable": job["status"] == "complete" and translated is not None, "frames": frames}
+
+    def scene_frame(self, job_id, timestamp):
+        with self.lock:
+            job = self.get(job_id)
+            video = Path(job["video"])
+            if source_signature(video) != job["signature"]:
+                raise ValueError("The source file changed. Start a new job to review it.")
+        options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+        result = subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{timestamp / 1000:.3f}", "-i", str(video),
+             "-map", "0:v:0", "-frames:v", "1", "-vf", "scale='min(960,iw)':-2", "-c:v", "mjpeg",
+             "-q:v", "4", "-f", "image2pipe", "-"],
+            capture_output=True, check=False, timeout=12, **options,
+        )
+        return result.stdout if result.returncode == 0 else b""
 
     def revise(self, job_id, number, text):
         if not isinstance(text, str) or not text.strip() or len(text) > 1500:

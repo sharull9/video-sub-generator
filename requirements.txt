@@ -1,1 +1,2 @@
 Flask>=3.1,<4
+PySide6-Essentials==6.12.1; sys_platform == "win32"

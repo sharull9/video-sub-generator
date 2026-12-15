@@ -16,7 +16,7 @@ def main():
         return pick_file(sys.argv[2])
     try:
         from app import main as start
-        return start()
+        return start(desktop=True)
     except (OSError, SystemExit) as exc:
         if sys.stderr is not None or "--no-browser" in sys.argv:
             raise

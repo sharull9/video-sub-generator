@@ -4,7 +4,7 @@ Generate timed SubRip subtitles from local video or audio. Whisper runs locally 
 
 ## Install on Windows
 
-Run the Windows x64 setup executable and open **Subtitle Workbench** from the Start menu. The installer includes the Python runtime, FFmpeg, the Vulkan build of whisper.cpp, and OCR dependencies. On first run, choose **Download** for the Whisper model, or **Use existing file** to import an official large-v3-turbo model. Translation CLIs are installed and signed in separately. The installed app stores jobs, configuration, and the model under `%LOCALAPPDATA%\SubtitleWorkbench\data`.
+Run the Windows x64 setup executable and open **Subtitle Workbench** from the Start menu. Jobs, cue review, and exports open in the native desktop window. The installer includes Qt, the Python runtime, FFmpeg, the Vulkan build of whisper.cpp, and OCR dependencies. On first run, choose **Download model** for the Whisper model, or **Use existing file** to import an official large-v3-turbo model. Translation CLIs are installed and signed in separately. The installed app stores jobs, configuration, and the model under `%LOCALAPPDATA%\SubtitleWorkbench\data`.
 
 ## Run from source
 
@@ -16,10 +16,10 @@ Install the dashboard dependencies with `python -m pip install -r requirements.t
 
 ## Run a job
 
-Open [Start Subtitle Workbench.cmd](Start%20Subtitle%20Workbench.cmd) on Windows, or run `python app.py` with your chosen Python environment. The dashboard opens at `http://127.0.0.1:8765`. Keep the launcher open while jobs run. You can close the browser tab and reconnect without interrupting the worker.
+Open [Start Subtitle Workbench.cmd](Start%20Subtitle%20Workbench.cmd) on Windows to launch the desktop dashboard. Closing the app pauses active jobs. To run the dashboard in a browser from source, run `python app.py` and open `http://127.0.0.1:8765`. Keep the Python process running while jobs are active.
 
 1. Choose a local video or audio file. Use Auto-detect or select the language spoken in the audio. FFmpeg reads the default audio track.
-2. Choose a target language and a translation CLI, or select Transcription only. Claude Code, Codex, OpenCode, and a configurable custom command are supported. Sign in to the chosen CLI before starting a job.
+2. Choose a target language and a translation CLI, or select Transcription only. Claude Code, Codex, OpenCode, and a configurable custom command are supported. Sign in to the chosen CLI before starting a job. In the desktop app, choose a model from **Names and CLI settings**, enter a model ID, or leave **CLI default** to use the CLI’s configuration.
 3. Add names under **Names and CLI settings**. A nearby `names.json` is loaded automatically. A glossary entry preserves the spelling when the word is used as a name. The translation request also includes neighboring cues so the CLI can distinguish names from common words.
 4. Enable **Read burned-in subtitles** to scan for light text near the bottom of the video. This supplies translation context and, when the languages match, a timing comparison. Tracks are timed to the audio. OCR quality varies with font, position, and contrast.
 5. Start the job. The first SRT is available as soon as Whisper finishes. Download the translated SRT when the remaining batches finish.
@@ -73,7 +73,7 @@ Replace `JOB_ID` with an ID from the list. `watch` emits status changes until th
 Install [Inno Setup 6](https://jrsoftware.org/isinfo.php), a Vulkan-enabled Windows x64 build of whisper.cpp, and Windows x64 FFmpeg. Create the virtual environment, then run:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-ocr.txt -r windows\requirements-build.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-ocr.txt -r windows\requirements-build.txt
 .\windows\build.ps1 -WhisperLicense C:/src/whisper.cpp/LICENSE
 ```
 

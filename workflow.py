@@ -12,7 +12,6 @@ import time
 from collections import defaultdict, deque
 from pathlib import Path
 
-
 CHUNK_SIZE = 36
 USAGE_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens", "cache_creation_input_tokens", "cost_usd")
 
@@ -49,7 +48,10 @@ def redact(text):
 def terminate_tree(process):
     if os.name == "nt":
         try:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                capture_output=True, check=False, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
         except (OSError, subprocess.TimeoutExpired):
             pass
     else:
