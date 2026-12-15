@@ -667,6 +667,7 @@ class Jobs:
                     answer, usage = providers.translate(
                         provider, prompt, model, config["custom_command"], run, cli_dir,
                         timeout=900 if provider == "t3code" else 240, project=self.root,
+                        title=f"{job['title']} · batch {index} of {job['total']}" + (" (repair)" if retry else ""),
                     )
                     rows = validate_translation(answer, batch)
                     status = "ok"

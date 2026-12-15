@@ -16,6 +16,7 @@ SUPPORTED_PROVIDERS = ("codex", "claude", "opencode", "t3code", "custom")
 # T3 Code runs the request as an agent thread. Models are "<provider instance>/<model>" as T3 Code lists them.
 T3_MODELS = (
     "claudeAgent/claude-sonnet-5-5", "claudeAgent/claude-haiku-5-5", "claudeAgent/claude-opus-5-5", "codex/gpt-6-luna",
+    "codex/gpt-6.2-sol", "antigravity/gemini-4-hydrogen", "opencode/opencode/deepseek-v4.1-flash",
 )
 T3_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["cues"],
@@ -44,6 +45,8 @@ CLAUDE_MODELS = (("sonnet", "Claude Sonnet (latest)"), ("haiku", "Claude Haiku (
 T3_LABELS = {
     "claudeAgent/claude-sonnet-5-5": "Claude Sonnet 5.5", "claudeAgent/claude-haiku-5-5": "Claude Haiku 5.5",
     "claudeAgent/claude-opus-5-5": "Claude Opus 5.5", "codex/gpt-6-luna": "GPT-6-Luna (Codex)",
+    "codex/gpt-6.2-sol": "GPT-6.2-Sol (Codex)", "antigravity/gemini-4-hydrogen": "Gemini 4 Hydrogen (Antigravity)",
+    "opencode/opencode/deepseek-v4.1-flash": "DeepSeek V4.1 Flash (OpenCode)",
 }
 
 
@@ -646,6 +649,7 @@ def translate(
     *,
     timeout: float | None = None,
     project: str | os.PathLike[str] | None = None,
+    title: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Run a translation prompt through a CLI provider and return ``(text, usage_dict)``."""
     if not isinstance(provider, str) or not provider.strip():
@@ -655,7 +659,7 @@ def translate(
 
     provider_id = provider.strip().lower()
     if provider_id == "t3code":
-        return _translate_t3(prompt, model, run or _default_run, workdir, project, timeout)
+        return _translate_t3(prompt, model, run or _default_run, workdir, project, timeout, title)
     args = _build_command(provider_id, model, custom_command)
     cwd = os.fspath(workdir) if workdir is not None else None
     runner = run if run is not None else _default_run
@@ -684,47 +688,48 @@ def translate(
     return text, {}
 
 
-def _translate_t3(prompt, model, run, workdir, project, timeout):
-    """Delegate a batch to a T3 Code agent thread: one thread per job, one turn per batch."""
+def _translate_t3(prompt, model, run, workdir, project, timeout, title):
+    """Hand one batch to a fresh T3 Code thread in the app's own, empty T3 project.
+
+    A thread per batch keeps each request short and independent. The dedicated project keeps
+    translation agents away from user code and their threads out of other projects' sidebars.
+    """
     cli = t3_cli()
     if cli is None:
         raise ProviderError("T3 Code is not installed. Open T3 Code once so it writes its t3 command.")
     if workdir is None:
         raise ProviderError("T3 Code needs a job folder to work in")
     folder = os.fspath(workdir)
+    os.makedirs(folder, exist_ok=True)
     schema = os.path.join(folder, "t3-schema.json")
     with open(schema, "w", encoding="utf-8") as handle:
         json.dump(T3_SCHEMA, handle)
-    thread_file = os.path.join(folder, "t3-thread.txt")
-    thread = open(thread_file, encoding="utf-8").read().strip() if os.path.isfile(thread_file) else ""
-    tail = ["-", "--output-schema", schema, "--wait", "--json"]
-    if thread:
-        args = [cli, "thread", "send", thread, *tail]
-    else:
-        root = os.fspath(project or folder)
-        if root not in _t3_projects:
-            # Adding an existing project fails harmlessly; either way the folder is a project afterwards.
-            try:
-                _call_runner(run, [cli, "project", "add", root, "--title", "Subtitle Workbench"], cwd=folder, stdin="", timeout=60)
-            except ProviderError:
-                pass
-            _t3_projects.add(root)
-        instance, _, model_id = (model or T3_MODELS[0]).partition("/")
-        if not model_id:
-            raise ProviderError("For T3 Code, enter the model as instance/model, for example claudeAgent/claude-sonnet-5-5")
-        args = [cli, "thread", "start", folder, *tail[:1], "--title", "Subtitle check", "--provider", instance, "--model", model_id, *tail[1:]]
+    root = os.path.join(os.fspath(project or folder), "t3-translations")
+    if root not in _t3_projects:
+        os.makedirs(root, exist_ok=True)
+        # Adding an existing project fails harmlessly; either way the folder is a project afterwards.
+        try:
+            _call_runner(run, [cli, "project", "add", root, "--title", "Subtitle Workbench translations"],
+                         cwd=root, stdin="", timeout=60)
+        except ProviderError:
+            pass
+        _t3_projects.add(root)
+    instance, _, model_id = (model or T3_MODELS[0]).partition("/")
+    if not model_id:
+        raise ProviderError("For T3 Code, enter the model as instance/model, for example claudeAgent/claude-sonnet-5-5")
+    args = [
+        cli, "thread", "start", root, "-", "--title", title or "Subtitle Workbench translation",
+        "--provider", instance, "--model", model_id, "--output-schema", schema, "--wait", "--json",
+    ]
     instructions = (
         "You are translating subtitles for Subtitle Workbench. Do not edit files or run commands. "
         "Submit the result through the output schema as {\"cues\": [...]}, with the same IDs.\n\n"
     )
-    stdout = _call_runner(run, args, cwd=folder, stdin=instructions + prompt, timeout=timeout or 900)
+    stdout = _call_runner(run, args, cwd=root, stdin=instructions + prompt, timeout=timeout or 900)
     try:
         result = json.loads(stdout[stdout.index("{"):])
     except ValueError as exc:
         raise ProviderError(f"T3 Code returned unreadable output: {stdout.strip()[:300]}") from exc
-    if result.get("threadId") and not thread:
-        with open(thread_file, "w", encoding="utf-8") as handle:
-            handle.write(str(result["threadId"]))
     if result.get("status") != "completed":
         raise ProviderError(f"T3 Code thread {result.get('status')}: {result.get('error') or result.get('reply') or 'no reply'}")
     output = result.get("output")
