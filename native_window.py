@@ -2,13 +2,14 @@
 
 import json
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QPixmap
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -17,7 +18,8 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
-    QGroupBox,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -42,54 +44,189 @@ from PySide6.QtWidgets import (
 )
 
 from providers import available_models
+from theme import COLORS, STATUS_TONES, apply_theme, families, fluent_icon
 from workflow import redact, save_json
 
-PROVIDERS = {"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "custom": "Custom CLI"}
+BRAND = Path(__file__).resolve().parent / "brand"
+PROVIDERS = {"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "t3code": "T3 Code", "custom": "Custom CLI"}
+MODES = (
+    ("AI checks only lines that look wrong", "review"),
+    ("AI translates every line", "all"),
+)
 LANGUAGES = (
     ("English", "en"), ("Turkish", "tr"), ("Spanish", "es"), ("French", "fr"),
     ("German", "de"), ("Arabic", "ar"), ("Hindi", "hi"), ("Japanese", "ja"),
     ("Korean", "ko"), ("Chinese", "zh"),
 )
+LANGUAGE_NAMES = {code: name for name, code in LANGUAGES}
 STATUSES = {
     "queued": "Queued", "running": "Running", "pausing": "Pausing",
     "paused": "Paused", "failed": "Needs attention", "complete": "Complete",
 }
-MEDIA_FILTER = "Video and audio (*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.ts *.wav *.mp3 *.flac *.m4a);;All files (*)"
+MEDIA_SUFFIXES = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".ts", ".wav", ".mp3", ".flac", ".m4a")
+MEDIA_FILTER = f"Video and audio ({' '.join('*' + suffix for suffix in MEDIA_SUFFIXES)});;All files (*)"
 UI_ERRORS = (OSError, ValueError, KeyError, subprocess.TimeoutExpired)
 
 
-def label(text="", *, wrap=False):
+# ── Small helpers ──────────────────────────────────────────────────────────────
+
+def restyle(widget, **properties):
+    """Set stylesheet properties and re-polish so the new selectors apply."""
+    for name, value in properties.items():
+        widget.setProperty(name, value)
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    return widget
+
+
+NOTE_EDGES = {"error": ("red_well", "red"), "hold": ("amber_well", "yellow_dim"), "ok": ("green_well", "green")}
+
+
+def set_note(widget, kind):
+    """Message strip with a coloured left edge. Set per widget: property selectors don't re-apply padding here."""
+    fill, edge = NOTE_EDGES[kind]
+    widget.setStyleSheet(f"background: {COLORS[fill]}; border-left: 3px solid {COLORS[edge]}; "
+                         "border-top-right-radius: 6px; border-bottom-right-radius: 6px; padding: 9px 12px;")
+    widget.setProperty("note", kind)
+
+
+def dot_icon(color, size=16):
+    pixmap = QPixmap(size * 2, size * 2)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(color))
+    painter.drawEllipse(QRectF(size - 5, size - 5, 10, 10))
+    painter.end()
+    pixmap.setDevicePixelRatio(2)
+    return QIcon(pixmap)
+
+
+def label(text="", *, wrap=False, role=None):
     widget = QLabel(text)
     widget.setTextFormat(Qt.TextFormat.PlainText)
     widget.setWordWrap(wrap)
+    if role:
+        widget.setProperty("role", role)
     return widget
 
 
-def heading(text, size):
-    widget = label(text, wrap=True)
-    font = QFont(widget.font())
-    font.setPointSize(size)
-    font.setBold(True)
-    widget.setFont(font)
-    return widget
+class ElidedLabel(QLabel):
+    """One line that ends in an ellipsis instead of clipping; the full text is in the tooltip."""
+
+    def __init__(self, text="", *, role=None, mode=Qt.TextElideMode.ElideRight):
+        super().__init__()
+        self.full = ""
+        self.mode = mode
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        if role:
+            self.setProperty("role", role)
+        self.setText(text)
+
+    def setText(self, text):
+        self.full = text
+        self.setToolTip(text if text else "")
+        self.fit()
+
+    def text(self):
+        return self.full
+
+    def fit(self):
+        width = max(0, self.contentsRect().width())
+        shown = self.fontMetrics().elidedText(self.full, self.mode, width) if width else self.full
+        super().setText(shown)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self.fit()
 
 
-def button(text, action):
+class NavButton(QPushButton):
+    """Left-column button laid out by hand, so its icon and text sit on fixed columns."""
+
+    def __init__(self, text, action, icon=None):
+        super().__init__()
+        self.setProperty("variant", "nav")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(36)
+        self.glyph = QLabel()
+        self.glyph.setFixedSize(16, 16)
+        self.glyph.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.caption = QLabel(text)
+        for part in (self.glyph, self.caption):
+            part.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            part.setStyleSheet("background: transparent;")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 0, 12, 0)
+        layout.setSpacing(12)
+        layout.addWidget(self.glyph)
+        layout.addWidget(self.caption, 1)
+        self.marker = QFrame(self, objectName="Indicator")
+        self.marker.setGeometry(0, 9, 3, 18)
+        self.marker.hide()
+        self.toggled.connect(self.marker.setVisible)
+        self.setAccessibleName(text)
+        if icon:
+            self.setIcon(fluent_icon(icon))
+        self.clicked.connect(action)
+
+    def setText(self, text):
+        self.caption.setText(text)
+        self.setAccessibleName(text)
+
+    def text(self):
+        return self.caption.text()
+
+    def setIcon(self, icon):
+        self.glyph.setPixmap(icon.pixmap(16, 16))
+
+    def set_muted(self, muted):
+        self.caption.setProperty("role", "muted" if muted else None)
+        restyle(self.caption)
+
+
+def short_error(text, lines=4, width=220):
+    """A failure in a few readable lines; the window shows the rest in the tooltip and Activity."""
+    kept = [line if len(line) <= width else line[:width - 1] + "…" for line in text.strip().splitlines() if line.strip()]
+    return "\n".join(kept[:lines] + (["…"] if len(kept) > lines else []))
+
+
+def button(text, action, variant=None, icon=None):
     widget = QPushButton(text)
+    if icon:
+        widget.setIcon(fluent_icon(icon, COLORS["yellow_ink"] if variant == "primary" else COLORS["text"], gap=6))
+        widget.setIconSize(QSize(22, 16))
+    widget.setCursor(Qt.CursorShape.PointingHandCursor)
+    if variant:
+        widget.setProperty("variant", variant)
     widget.clicked.connect(action)
     return widget
 
 
-def row(*widgets):
+def row(*widgets, spacing=8):
     layout = QHBoxLayout()
+    layout.setSpacing(spacing)
     for widget in widgets:
         layout.addWidget(widget)
     return layout
 
 
+def rule():
+    line = QFrame()
+    line.setProperty("role", "rule")
+    return line
+
+
 def scroll(widget):
     area = QScrollArea()
     area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
     area.setWidget(widget)
     return area
 
@@ -102,18 +239,69 @@ def select(items):
 
 
 def duration(seconds):
-    minutes, seconds = divmod(round(seconds), 60)
-    return f"{minutes:02}:{seconds:02}"
+    """Media length as m:ss, or h:mm:ss past an hour."""
+    hours, rest = divmod(round(seconds), 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes:02}:{seconds:02}"
 
+
+def timecode(ms):
+    """SRT timecode, the format subtitlers read every day."""
+    hours, rest = divmod(int(ms), 3_600_000)
+    minutes, rest = divmod(rest, 60_000)
+    seconds, millis = divmod(rest, 1000)
+    return f"{hours:02}:{minutes:02}:{seconds:02},{millis:03}"
+
+
+def relative_time(timestamp):
+    delta = time.time() - timestamp
+    if delta < 60:
+        return "just now"
+    if delta < 3600:
+        return f"{int(delta // 60)} min ago"
+    if delta < 86400:
+        return f"{int(delta // 3600)} h ago"
+    if delta < 7 * 86400:
+        days = int(delta // 86400)
+        return "yesterday" if days == 1 else f"{days} days ago"
+    return f"{datetime.fromtimestamp(timestamp):%d %b %Y}"
+
+
+def language_name(code):
+    return "Auto-detect" if code == "auto" else LANGUAGE_NAMES.get(code, code.upper())
+
+
+def media_in(folder, recursive):
+    pattern = "**/*" if recursive else "*"
+    return sorted(path for path in Path(folder).glob(pattern) if path.is_file() and path.suffix.lower() in MEDIA_SUFFIXES)
+
+
+def wrap_text(text, metrics, width):
+    lines, current = [], ""
+    for word in text.split():
+        trial = f"{current} {word}".strip()
+        if current and metrics.horizontalAdvance(trial) > width:
+            lines.append(current)
+            current = word
+        else:
+            current = trial
+    if current:
+        lines.append(current)
+    return lines
+
+
+# ── Form pieces kept from the original window ─────────────────────────────────
 
 class LanguageField(QWidget):
     def __init__(self, items):
         super().__init__()
         self.choice = select([*items, ("Other…", "other")])
         self.code = QLineEdit(placeholderText="Language code, e.g. pt-br", accessibleName="Language code")
-        layout = row(self.choice, self.code)
+        layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.setLayout(layout)
+        layout.setSpacing(6)
+        layout.addWidget(self.choice)
+        layout.addWidget(self.code)
         self.setFocusProxy(self.choice)
         self.code.hide()
         self.choice.currentIndexChanged.connect(lambda: self.code.setVisible(self.choice.currentData() == "other"))
@@ -129,27 +317,35 @@ class LanguageField(QWidget):
 
 
 class ModelPicker(QComboBox):
+    """Dropdown of the models the selected CLI reports. The CLI's own default comes first."""
+
     def __init__(self, catalog):
         super().__init__()
         self.catalog = catalog
         self.provider = ""
-        self.setEditable(True)
-        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.setToolTip("Choose a model or enter its exact ID. CLI default uses the provider’s settings.")
+        self.setEditable(False)
+        self.setToolTip("Models reported by the selected CLI. CLI default uses the model set in that CLI.")
 
     def set_provider(self, provider, selected=""):
         self.provider = provider
         self.setEnabled(bool(provider))
+        self.blockSignals(True)
         self.clear()
-        choices = dict.fromkeys(("CLI default", *self.catalog(provider), selected or "CLI default"))
-        self.addItems(list(choices))
-        self.setCurrentText(selected or "CLI default")
+        self.addItem("CLI default", "")
+        for model, name in self.catalog(provider):
+            self.addItem(name, model)
+            self.setItemData(self.count() - 1, model, Qt.ItemDataRole.ToolTipRole)
+        if selected and self.findData(selected) < 0:
+            # A model saved earlier that the CLI no longer lists stays selectable rather than being dropped.
+            self.addItem(f"{selected} (not listed)", selected)
+        self.setCurrentIndex(max(0, self.findData(selected)))
+        self.blockSignals(False)
 
     def value(self):
-        value = self.currentText().strip()
-        return "" if value == "CLI default" else value
+        return self.currentData() or ""
 
     def showPopup(self):
+        # The Codex and OpenCode lists load in the background; refresh in case they arrived after opening.
         self.set_provider(self.provider, self.value())
         super().showPopup()
 
@@ -157,7 +353,7 @@ class ModelPicker(QComboBox):
 class TranslationOptions(QWidget):
     def __init__(self, availability, values, catalog, *, primary=False):
         super().__init__()
-        providers = [(name if availability[key] else f"{name} (unavailable)", key) for key, name in PROVIDERS.items()]
+        providers = [(name if availability[key] else f"{name} (not installed)", key) for key, name in PROVIDERS.items()]
         self.provider = select(providers)
         self.fallback = select([("None", ""), *providers])
         self.model = ModelPicker(catalog)
@@ -171,11 +367,12 @@ class TranslationOptions(QWidget):
         self.fallback.currentIndexChanged.connect(lambda: self.fallback_model.set_provider(self.fallback.currentData()))
         form = QFormLayout(self)
         form.setContentsMargins(0, 0, 0, 0)
+        form.setVerticalSpacing(10)
         if primary:
-            form.addRow("Translation CLI", self.provider)
-        form.addRow("Model ID", self.model)
-        form.addRow("Fallback CLI", self.fallback)
-        form.addRow("Fallback model ID", self.fallback_model)
+            form.addRow("Translator", self.provider)
+        form.addRow("Model", self.model)
+        form.addRow("Fallback translator", self.fallback)
+        form.addRow("Fallback model", self.fallback_model)
 
     def values(self):
         return {
@@ -184,34 +381,218 @@ class TranslationOptions(QWidget):
         }
 
 
-class SceneFrame(QLabel):
+# ── Painted widgets ────────────────────────────────────────────────────────────
+
+class Timeline(QWidget):
+    """The job's stages drawn as an edit timeline, with a playhead at the current position."""
+
+    def __init__(self, display):
+        super().__init__()
+        self.display = display
+        self.state = ((), 0, 0.0, "queued")
+        self.setMinimumHeight(64)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName("Job stages")
+
+    def set_state(self, steps, stage, status, done, total):
+        keys = [key for key, _ in steps]
+        if status == "complete":
+            position, fraction = len(steps), 0.0
+        else:
+            position = keys.index(stage) if stage in keys else 0
+            fraction = min(1.0, done / total) if total > 1 else 0.0
+        state = (tuple(steps), position, fraction, status)
+        if state != self.state:
+            self.state = state
+            current = steps[min(position, len(steps) - 1)][1]
+            self.setAccessibleDescription("All stages finished" if status == "complete" else f"Current stage: {current}")
+            self.update()
+
+    def paintEvent(self, _event):
+        steps, position, fraction, status = self.state
+        if not steps:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        colors = {key: QColor(value) for key, value in COLORS.items()}
+        colors["well"] = colors["line"]
+        head = {"failed": colors["red"], "paused": colors["yellow_dim"], "pausing": colors["yellow_dim"]}.get(status, colors["yellow"])
+        gap, top, height = 6, 14, 4
+        width = (self.width() - gap * (len(steps) - 1)) / len(steps)
+        caption = QFont(self.font())
+        caption.setPointSizeF(9)
+        strong = QFont(caption)
+        strong.setWeight(QFont.Weight.DemiBold)
+        playhead_x = None
+        for index, (_, title) in enumerate(steps):
+            left = index * (width + gap)
+            track = QRectF(left, top, width, height)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(colors["well"])
+            painter.drawRoundedRect(track, 2, 2)
+            if status == "complete" or index < position:
+                painter.setBrush(colors["green"] if status == "complete" else colors["done"])
+                painter.drawRoundedRect(track, 2, 2)
+            elif index == position:
+                if fraction > 0:
+                    painter.setBrush(head)
+                    painter.drawRoundedRect(QRectF(left, top, max(4.0, width * fraction), height), 2, 2)
+                playhead_x = left + width * fraction
+            current = index == position and status != "complete"
+            painter.setFont(strong if current else caption)
+            painter.setPen(colors["text"] if current else colors["muted"] if index < position or status == "complete" else colors["faint"])
+            metrics = QFontMetrics(painter.font())
+            painter.drawText(QRectF(left, top + height + 9, width, metrics.height() + 2),
+                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                             metrics.elidedText(title, Qt.TextElideMode.ElideRight, int(width)))
+        if playhead_x is not None:
+            x = max(1.0, min(playhead_x, self.width() - 1.0))
+            painter.setPen(QPen(head, 2))
+            painter.drawLine(QPointF(x, top - 5), QPointF(x, top + height + 5))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(head)
+            painter.drawPolygon(QPolygonF([QPointF(x - 5, 2), QPointF(x + 5, 2), QPointF(x, top - 4)]))
+
+
+class ScreenView(QWidget):
+    """A frame from the video with the cue drawn on it the way a viewer will see it."""
+
+    def __init__(self):
+        super().__init__()
+        self.image = QPixmap()
+        self.message = ""
+        self.source = ""
+        self.translation = None
+        self.setMinimumHeight(240)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_picture(self, contents, message):
+        self.image = QPixmap()
+        if contents:
+            self.image.loadFromData(contents)
+        self.message = message
+        self.update()
+
+    def set_lines(self, source, translation):
+        self.source, self.translation = source, translation
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        height = min(470, max(240, round(self.width() * 9 / 16)))
+        if self.height() != height:
+            self.setFixedHeight(height)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        frame = QPainterPath()
+        frame.addRoundedRect(QRectF(self.rect()), 8, 8)
+        painter.setClipPath(frame)
+        painter.fillRect(self.rect(), QColor(COLORS["screen"]))
+        area = self.rect()
+        if not self.image.isNull():
+            size = self.image.size().scaled(area.size(), Qt.AspectRatioMode.KeepAspectRatio)
+            target = QRect(0, 0, size.width(), size.height())
+            target.moveCenter(area.center())
+            painter.drawPixmap(target, self.image)
+        else:
+            width = min(area.width(), int(area.height() * 16 / 9))
+            target = QRect(0, 0, width, area.height())
+            target.moveCenter(area.center())
+            painter.setPen(QColor(COLORS["faint"]))
+            painter.drawText(area.adjusted(16, 0, -16, -area.height() // 3), Qt.AlignmentFlag.AlignCenter, self.message)
+
+        pixel = max(13, int(target.height() * 0.055))
+        lines = []
+        for text, color, scale in ((self.source, "#ffffff", 0.86 if self.translation else 1.0), (self.translation, COLORS["yellow"], 1.0)):
+            if not text:
+                continue
+            font = QFont("Segoe UI")
+            font.setPixelSize(max(12, int(pixel * scale)))
+            font.setWeight(QFont.Weight.DemiBold)
+            metrics = QFontMetrics(font)
+            lines.extend((line, color, font, metrics) for line in wrap_text(text, metrics, target.width() * 0.86))
+        y = target.bottom() - target.height() * 0.06
+        for line, color, font, metrics in reversed(lines):
+            path = QPainterPath()
+            path.addText(target.center().x() - metrics.horizontalAdvance(line) / 2, y, font, line)
+            painter.strokePath(path, QPen(QColor(0, 0, 0, 235), max(2.5, font.pixelSize() * 0.16),
+                                          Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.fillPath(path, QColor(color))
+            y -= metrics.lineSpacing() * 1.02
+
+
+class Thumbnail(QLabel):
     def __init__(self):
         super().__init__()
         self.image = QPixmap()
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setMinimumHeight(122)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-        self.setFrameShape(QLabel.Shape.StyledPanel)
+        self.setFixedHeight(84)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setStyleSheet(f"background: {COLORS['screen']}; color: {COLORS['faint']}; font-size: 9pt; border-radius: 6px;")
 
     def set_image(self, contents, message):
         self.image = QPixmap()
         if contents and self.image.loadFromData(contents):
-            self.fit_image()
+            self.fit()
         else:
+            self.setPixmap(QPixmap())
             self.setText(message)
-            self.setToolTip(message)
 
-    def fit_image(self):
-        self.setPixmap(self.image.scaled(
-            self.contentsRect().size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation,
-        ))
-        self.setToolTip("")
+    def fit(self):
+        self.setPixmap(self.image.scaled(self.contentsRect().size(), Qt.AspectRatioMode.KeepAspectRatio,
+                                         Qt.TransformationMode.SmoothTransformation))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if not self.image.isNull():
-            self.fit_image()
+            self.fit()
 
+
+# ── Queue rail ─────────────────────────────────────────────────────────────────
+
+class QueueRow(QWidget):
+    def __init__(self, job, selected=False):
+        super().__init__()
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        status = job["status"]
+        title = ElidedLabel(job["title"], mode=Qt.TextElideMode.ElideMiddle)
+        title.setObjectName("QueueTitle")
+        source = "Auto" if job["source"] == "auto" else job["source"].upper()
+        languages = f"{source} → {job['target'].upper()}" if job["target"] else f"{source} transcript"
+        meta = ElidedLabel(f"{languages}   {relative_time(job['created'])}", role="faint")
+        word = label(STATUSES.get(status, status))
+        word.setProperty("status", STATUS_TONES.get(status, "muted"))
+        progress = QProgressBar(textVisible=False)
+        progress.setRange(0, max(1, job["total"]))
+        progress.setValue(progress.maximum() if status == "complete" else min(job["done"], progress.maximum()))
+        progress.setProperty("tone", {"complete": "green", "failed": "red", "paused": "muted", "pausing": "muted", "queued": "muted"}.get(status, ""))
+        indicator = QFrame(objectName="Indicator")
+        indicator.setFixedSize(3, 18)
+        indicator.setVisible(selected)
+        text = QVBoxLayout()
+        text.setSpacing(3)
+        text.addWidget(title)
+        word.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        details = row(word, meta, spacing=10)
+        details.setStretch(1, 1)
+        text.addLayout(details)
+        if status in {"running", "queued", "pausing"} or (status != "complete" and job["done"]):
+            text.addSpacing(3)
+            text.addWidget(progress)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 9, 12, 9)
+        layout.setSpacing(9)
+        layout.addWidget(indicator, alignment=Qt.AlignmentFlag.AlignVCenter)
+        if not selected:
+            layout.setContentsMargins(12, 9, 12, 9)
+            indicator.hide()
+            layout.removeWidget(indicator)
+        layout.addLayout(text, 1)
+
+
+# ── Tabs ───────────────────────────────────────────────────────────────────────
 
 class CueReview(QWidget):
     frame_ready = Signal(int, str, bytes, str)
@@ -225,44 +606,89 @@ class CueReview(QWidget):
         self.request = 0
         self.pending = []
         self.frame_ready.connect(self.show_frame)
+        self.debounce = QTimer(self, singleShot=True, interval=280)
+        self.debounce.timeout.connect(self.load)
 
         self.number = QSpinBox(minimum=1, maximum=1, accessibleName="Cue number")
-        self.load_button = button("Show scene", self.load)
+        self.number.setFixedWidth(84)
+        self.number.valueChanged.connect(lambda: self.debounce.start())
+        cue_label = label("Cue", role="muted")
+        cue_label.setBuddy(self.number)
+        self.previous = button("", lambda: self.number.setValue(self.number.value() - 1), icon="previous")
+        self.next = button("", lambda: self.number.setValue(self.number.value() + 1), icon="next")
+        self.previous.setToolTip("Previous cue")
+        self.next.setToolTip("Next cue")
+        self.previous.setAccessibleName("Previous cue")
+        self.next.setAccessibleName("Next cue")
+        self.span = label(role="timecode")
+        controls = row(cue_label, self.number, self.previous, self.next)
+        controls.addSpacing(10)
+        controls.addWidget(self.span)
+        controls.addStretch(1)
+
         self.status = label(wrap=True)
-        self.context = label(wrap=True)
-        self.context.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.translation = QPlainTextEdit(accessibleName="Translation")
-        self.translation.setMaximumHeight(100)
-        self.save_button = button("Save translation", self.save)
-        self.frames = {}
-        frame_row = QHBoxLayout()
+        self.status.hide()
+        self.screen = ScreenView()
+
+        strip = QHBoxLayout()
+        strip.setSpacing(8)
+        self.thumbs = {}
         for slot in ("before", "during", "after"):
-            title, frame = label(slot.title()), SceneFrame()
-            pane = QVBoxLayout()
-            pane.addWidget(title)
-            pane.addWidget(frame, 1)
-            frame_row.addLayout(pane, 1)
-            self.frames[slot] = title, frame
+            column = QVBoxLayout()
+            column.setSpacing(4)
+            caption = label(role="faint")
+            frame = Thumbnail()
+            column.addWidget(frame)
+            column.addWidget(caption)
+            strip.addLayout(column, 1)
+            self.thumbs[slot] = caption, frame
+
+        self.context = label(wrap=True)
+        self.context.setTextFormat(Qt.TextFormat.RichText)
+        self.context.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.context.setAlignment(Qt.AlignmentFlag.AlignTop)
+        source_column = QVBoxLayout()
+        source_column.setSpacing(6)
+        source_column.addWidget(label("Source line and its neighbours", role="faint"))
+        source_column.addWidget(self.context, 1)
+
+        self.translation = QPlainTextEdit(accessibleName="Translation")
+        self.translation.setProperty("role", "editor")
+        self.translation.setFixedHeight(92)
+        self.save_button = button("Save translation", self.save, "primary", "save")
+        self.translation_hint = label(role="faint", wrap=True)
+        self.editor = QWidget()
+        edit = QVBoxLayout(self.editor)
+        edit.setContentsMargins(0, 0, 0, 0)
+        edit.setSpacing(6)
+        edit.addWidget(label("Translation", role="faint"))
+        edit.addWidget(self.translation)
+        actions = row(self.translation_hint)
+        actions.addWidget(self.save_button, alignment=Qt.AlignmentFlag.AlignRight)
+        edit.addLayout(actions)
+
+        words = QHBoxLayout()
+        words.setSpacing(24)
+        words.addLayout(source_column, 1)
+        words.addWidget(self.editor, 1)
 
         self.content = QWidget()
         details = QVBoxLayout(self.content)
         details.setContentsMargins(0, 0, 0, 0)
-        details.addLayout(frame_row, 1)
-        details.addWidget(self.context)
-        self.editor = QGroupBox("Translation")
-        edit = QVBoxLayout(self.editor)
-        edit.addWidget(self.translation)
-        edit.addWidget(self.save_button, alignment=Qt.AlignmentFlag.AlignLeft)
-        details.addWidget(self.editor)
+        details.setSpacing(12)
+        details.addWidget(self.screen)
+        details.addLayout(strip)
+        details.addLayout(words)
 
+        self.empty = label("Cues appear here once Whisper finishes the transcript.", role="muted", wrap=True)
         layout = QVBoxLayout(self)
-        cue_label = label("Cue number")
-        cue_label.setBuddy(self.number)
-        controls = row(cue_label, self.number, self.load_button)
-        controls.addStretch(1)
+        layout.setContentsMargins(0, 16, 0, 8)
+        layout.setSpacing(12)
         layout.addLayout(controls)
         layout.addWidget(self.status)
-        layout.addWidget(self.content, 1)
+        layout.addWidget(self.content)
+        layout.addWidget(self.empty)
+        layout.addStretch(1)
         self.content.hide()
 
     def show_job(self, job):
@@ -273,59 +699,147 @@ class CueReview(QWidget):
             for future in self.pending:
                 future.cancel()
             self.pending.clear()
+            self.number.blockSignals(True)
             self.number.setValue(1)
+            self.number.blockSignals(False)
             self.content.hide()
-            self.status.clear()
+            self.span.clear()
+            self.set_status("")
         self.number.setMaximum(max(1, job["cues"]))
+        self.empty.setVisible(not job["cues"])
+        self.previous.setEnabled(self.number.value() > 1)
+        self.next.setEnabled(self.number.value() < job["cues"])
 
     def load(self):
+        if self.job_id is None:
+            return
         try:
             cue = self.jobs.cue(self.job_id, self.number.value())
         except UI_ERRORS as exc:
-            self.status.setText(redact(exc))
+            self.set_status(redact(exc), error=True)
             return
         self.cue_id = cue["id"]
         self.request += 1
         for future in self.pending:
             future.cancel()
         self.pending.clear()
-        self.status.clear()
-        self.context.setText("\n".join(
-            f"{title}  {line['text']}" for title, line in (
-                ("Previous", cue["before"]), ("Source", cue), ("Next", cue["after"]),
-            ) if line
-        ))
-        self.editor.setVisible(cue["translated"] is not None)
+        self.set_status("")
+        self.previous.setEnabled(self.number.value() > 1)
+        self.next.setEnabled(self.number.value() < self.number.maximum())
+        self.span.setText(f"{timecode(cue['start_ms'])}  →  {timecode(cue['end_ms'])}")
+
+        def line(entry, colour):
+            text = (entry["text"] if entry else "").replace("&", "&amp;").replace("<", "&lt;")
+            return f'<p style="color:{colour}; margin:0 0 8px 0;">{text}</p>' if text else ""
+
+        self.context.setText(
+            line(cue["before"], COLORS["faint"]) + line(cue, COLORS["text"]).replace("<p ", '<p style="font-size:12pt;" ', 1)
+            .replace('style="font-size:12pt;" style="', 'style="font-size:12pt; ') + line(cue["after"], COLORS["faint"])
+        )
+        has_translation = cue["translated"] is not None
+        self.editor.setVisible(has_translation)
         self.translation.setPlainText(cue["translated"] or "")
         self.translation.setReadOnly(not cue["editable"])
         self.save_button.setVisible(cue["editable"])
+        self.translation_hint.setText("" if cue["editable"] else "Editing opens when the job is complete.")
+        self.screen.set_lines(cue["text"], cue["translated"])
+        self.screen.set_picture(b"", "Loading the frame…")
         self.content.show()
-        for slot, timestamp in cue["frames"].items():
-            title, frame = self.frames[slot]
-            title.setText(f"{slot.title()}  {duration(timestamp // 1000)}.{timestamp % 1000:03}")
+        names = {"before": "2.5 s before", "during": "During the line", "after": "2.5 s after"}
+        for slot, stamp in cue["frames"].items():
+            caption, frame = self.thumbs[slot]
+            caption.setText(f"{names[slot]}   {timecode(stamp)}")
             frame.set_image(b"", "Loading…")
-            self.pending.append(self.executor.submit(self.read_frame, self.job_id, self.request, slot, timestamp))
+            self.pending.append(self.executor.submit(self.read_frame, self.job_id, self.request, slot, stamp))
 
-    def read_frame(self, job_id, request, slot, timestamp):
+    def read_frame(self, job_id, request, slot, stamp):
         try:
-            contents = self.jobs.scene_frame(job_id, timestamp)
+            contents = self.jobs.scene_frame(job_id, stamp)
         except UI_ERRORS as exc:
             self.frame_ready.emit(request, slot, b"", redact(exc))
         else:
-            self.frame_ready.emit(request, slot, contents, "No video frame")
+            self.frame_ready.emit(request, slot, contents, f"No picture at {timecode(stamp)}")
 
     def show_frame(self, request, slot, contents, message):
-        if request == self.request:
-            self.frames[slot][1].set_image(contents, message)
+        if request != self.request:
+            return
+        self.thumbs[slot][1].set_image(contents, "No picture")
+        if slot == "during":
+            self.screen.set_picture(contents, message)
 
     def save(self):
         try:
             cue = self.jobs.revise(self.job_id, self.cue_id, self.translation.toPlainText())
         except UI_ERRORS as exc:
-            self.status.setText(redact(exc))
+            self.set_status(redact(exc), error=True)
         else:
             self.translation.setPlainText(cue["translated"])
-            self.status.setText(f"Cue {cue['id']} saved. The revised SRT is available in Overview.")
+            self.screen.set_lines(cue["text"], cue["translated"])
+            self.set_status(f"Saved cue {cue['id']}. The translated SRT now has this wording.")
+
+    def set_status(self, text, *, error=False):
+        self.status.setText(text)
+        self.status.setVisible(bool(text))
+        set_note(self.status, "error" if error else "ok")
+
+
+class OutputsView(QWidget):
+    KINDS = (
+        ("source", "Original subtitles", "Timed to the audio, in the spoken language.", "Save SRT…"),
+        ("translated", "Translated subtitles", "The same timing with the translated text.", "Save SRT…"),
+        ("alignment", "Timing comparison", "How burned-in text lines up with the audio timing.", "Save JSON…"),
+    )
+
+    def __init__(self, export):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 8, 0, 8)
+        layout.setSpacing(0)
+        self.rows = {}
+        for kind, name, description, action in self.KINDS:
+            line = QHBoxLayout()
+            line.setContentsMargins(0, 14, 0, 14)
+            text = QVBoxLayout()
+            text.setSpacing(2)
+            title = label(name)
+            note = label(description, role="muted", wrap=True)
+            text.addWidget(title)
+            text.addWidget(note)
+            control = button(action, lambda checked=False, kind=kind: export(kind), icon="save")
+            line.addLayout(text, 1)
+            line.addWidget(control, alignment=Qt.AlignmentFlag.AlignVCenter)
+            layout.addLayout(line)
+            layout.addWidget(rule())
+            self.rows[kind] = (note, description, control)
+        self.info = label(wrap=True, role="muted")
+        layout.addSpacing(14)
+        layout.addWidget(self.info)
+        layout.addStretch(1)
+
+    def show_job(self, job):
+        for kind, (note, description, control) in self.rows.items():
+            ready = bool(job["alignment"] if kind == "alignment" else job["outputs"].get(kind))
+            control.setEnabled(ready)
+            if kind == "translated" and not job["target"]:
+                note.setText("This job is a transcript only.")
+            elif kind == "alignment" and not job["ocr"]:
+                note.setText("Turn on reading burned-in subtitles to get a comparison.")
+            else:
+                note.setText(description if ready else f"{description} Not ready yet.")
+        details = [f"{job['cues']:,} cues in the transcript." if job["cues"] else "Subtitles appear here as soon as each one is ready."]
+        if reviewed := job.get("reviewed"):
+            details.append(f"The AI checked {reviewed['flagged']:,} of {reviewed['total']:,} lines. "
+                           "The others use the offline translation as drafted.")
+        if alignment := job["alignment"]:
+            details.append(f"{alignment['matched']} close matches across {job['ocr_cues']} burned-in lines; "
+                           f"{alignment['over_2_seconds']} start more than 2 seconds apart.")
+        if job["flags"]:
+            details.append(f"{len(job['flags'])} name mentions need a look. The job report lists their cue numbers.")
+        elif job["names_count"]:
+            details.append(f"{job['names_count']} names from the glossary were kept as spelled.")
+        if job["exported"]:
+            details.append("Also saved next to the video as " + " and ".join(Path(path).name for path in job["exported"].values()) + ".")
+        self.info.setText("\n".join(details))
 
 
 class UsageView(QWidget):
@@ -337,18 +851,25 @@ class UsageView(QWidget):
     def __init__(self, export):
         super().__init__()
         self.previous = None
-        self.summary = label(wrap=True)
+        self.summary = label(wrap=True, role="muted")
         self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels(["CLI", "Requests", "Failed", *(name for name, _ in self.fields), "Elapsed"])
+        self.table.setHorizontalHeaderLabels(["Translator", "Requests", "Failed", *(name for name, _ in self.fields), "Time"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft)
         self.table.verticalHeader().hide()
+        self.table.setShowGrid(False)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setMaximumHeight(170)
         self.quota = QPlainTextEdit(readOnly=True, accessibleName="Reported quota")
+        self.quota.setProperty("role", "log")
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 16, 0, 8)
+        layout.setSpacing(10)
         layout.addWidget(self.summary)
-        layout.addWidget(self.table, 3)
-        layout.addWidget(label("Reported quota"))
-        layout.addWidget(self.quota, 2)
+        layout.addWidget(self.table)
+        layout.addWidget(label("Quota the translator reported", role="faint"))
+        layout.addWidget(self.quota, 1)
         layout.addWidget(button("Save job report…", export), alignment=Qt.AlignmentFlag.AlignLeft)
 
     def show_job(self, job):
@@ -358,8 +879,9 @@ class UsageView(QWidget):
             return
         self.previous = state
         self.summary.setText(
-            "Totals include available CLI values. Partial totals show requests with a reported value."
-            if usage else "Usage appears after the first CLI request finishes." if job["target"] else "This job uses local transcription."
+            "Totals include every value the translator reported. A fraction shows how many requests reported it."
+            if usage else "Usage appears after the first translation request finishes." if job["target"]
+            else "This job only transcribes, so nothing is sent to a translator."
         )
         self.table.setRowCount(len(usage))
         quotas = []
@@ -381,7 +903,144 @@ class UsageView(QWidget):
                 self.table.setItem(index, column, QTableWidgetItem(value))
             if "rate_limits" in values:
                 quotas.append(f"{name}\n{json.dumps(values['rate_limits'], ensure_ascii=False, indent=2)}")
-        self.quota.setPlainText("\n\n".join(quotas) or "No quota data reported.")
+        self.quota.setPlainText("\n\n".join(quotas) or "No quota reported yet.")
+
+
+class SettingsDialog(QDialog):
+    """Default translator, how translation uses AI, and the lifetime work record."""
+
+    def __init__(self, parent, jobs, availability, catalog):
+        super().__init__(parent, windowTitle="Settings")
+        self.jobs = jobs
+        self.resize(620, 560)
+        settings = jobs.settings()
+        self.provider = select([("Ask each time", ""), *(
+            (name if availability[key] else f"{name} (not installed)", key) for key, name in PROVIDERS.items()
+        )])
+        self.provider.setCurrentIndex(max(0, self.provider.findData(settings["provider"])))
+        self.model = ModelPicker(catalog)
+        self.model.set_provider(settings["provider"], settings["model"])
+        self.provider.currentIndexChanged.connect(lambda: self.model.set_provider(self.provider.currentData()))
+        self.mode = select(MODES)
+        self.mode.setCurrentIndex(max(0, self.mode.findData(settings["mode"])))
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 18)
+        layout.setSpacing(12)
+        layout.addWidget(label("Defaults for new jobs", role="heading"))
+        form = QFormLayout()
+        form.setVerticalSpacing(10)
+        form.addRow("Translator", self.provider)
+        form.addRow("Model", self.model)
+        form.addRow("Translation", self.mode)
+        layout.addLayout(form)
+        layout.addWidget(label(
+            "With T3 Code, each AI check runs as a thread you can watch in T3 Code. "
+            "CLI default uses Claude Sonnet 5.5 there.", role="faint", wrap=True))
+
+        layout.addSpacing(8)
+        layout.addWidget(rule())
+        layout.addWidget(label("Work record", role="heading"))
+        self.since = label(role="faint")
+        layout.addWidget(self.since)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(30)
+        grid.setVerticalSpacing(12)
+        self.stats = {}
+        for index, (key, caption) in enumerate((
+            ("complete", "Jobs finished"), ("media", "Media subtitled"), ("cues", "Lines transcribed"),
+            ("translated", "Lines translated"), ("reviewed", "Lines the AI checked"), ("skipped", "Lines kept offline"),
+            ("requests", "AI requests"), ("tokens", "Tokens reported"), ("cost", "Cost reported"),
+        )):
+            box = QVBoxLayout()
+            box.setSpacing(1)
+            box.addWidget(label(caption, role="fact-label"))
+            value = label(role="fact")
+            box.addWidget(value)
+            grid.addLayout(box, index // 3, index % 3)
+            self.stats[key] = value
+        layout.addLayout(grid)
+        self.cleared = label(role="faint", wrap=True)
+        layout.addWidget(self.cleared)
+        actions = row(button("Save totals as JSON…", parent.export_usage, icon="save"),
+                      button("Clear finished jobs…", self.clear), button("Reset the record…", self.reset))
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        layout.addStretch(1)
+        controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        controls.button(QDialogButtonBox.StandardButton.Save).setProperty("variant", "primary")
+        controls.accepted.connect(self.save)
+        controls.rejected.connect(self.reject)
+        layout.addWidget(controls)
+        self.show_record()
+
+    def show_record(self):
+        record = self.jobs.work_record()
+        tokens = sum((values.get("input_tokens") or 0) + (values.get("output_tokens") or 0) for values in record["usage"].values())
+        cost = sum(values.get("cost_usd") or 0 for values in record["usage"].values())
+        hours = record["media_seconds"] / 3600
+        values = {
+            "complete": f"{record['complete']:,}", "media": f"{hours:,.1f} h" if hours >= 1 else duration(record["media_seconds"]),
+            "cues": f"{record['cues']:,}", "translated": f"{record['translated_cues']:,}",
+            "reviewed": f"{record['ai_reviewed']:,}", "skipped": f"{record['ai_skipped']:,}",
+            "requests": f"{record['requests']:,}", "tokens": f"{tokens:,}" if tokens else "—", "cost": f"${cost:,.2f}" if cost else "—",
+        }
+        for key, value in values.items():
+            self.stats[key].setText(value)
+        self.since.setText(f"Since {datetime.fromtimestamp(record['since']):%d %b %Y}" if record["since"] else "No jobs yet")
+        self.cleared.setText(f"Includes {record['cleared']} cleared jobs. Clearing removes job files, not these totals."
+                             if record["cleared"] else "Clearing removes finished job files from the queue. These totals stay.")
+
+    def clear(self):
+        answer = QMessageBox.question(
+            self, "Clear finished jobs",
+            "Remove finished, failed, and paused jobs from the queue and delete their working files? "
+            "Subtitles already saved next to your videos stay, and the work record keeps their totals.")
+        if answer == QMessageBox.StandardButton.Yes:
+            count = self.jobs.clear_finished()
+            self.show_record()
+            QMessageBox.information(self, "Clear finished jobs", f"Cleared {count} jobs.")
+
+    def reset(self):
+        answer = QMessageBox.question(self, "Reset the record", "Set every total in the work record back to zero? Jobs in the queue stay.")
+        if answer == QMessageBox.StandardButton.Yes:
+            self.jobs.reset_record()
+            self.show_record()
+
+    def save(self):
+        try:
+            self.jobs.save_settings({"provider": self.provider.currentData(), "model": self.model.value(),
+                                     "mode": self.mode.currentData()})
+        except UI_ERRORS as exc:
+            QMessageBox.warning(self, "Settings", redact(exc))
+            return
+        self.accept()
+
+
+# ── Pages ──────────────────────────────────────────────────────────────────────
+
+class FileWell(QFrame):
+    """Drop target and summary for the chosen media file."""
+
+    dropped = Signal(str)
+
+    def __init__(self):
+        super().__init__(objectName="FileWell")
+        self.setAcceptDrops(True)
+        self.setMinimumHeight(128)
+
+    def dragEnterEvent(self, event):
+        urls = event.mimeData().urls()
+        if urls and urls[0].isLocalFile():
+            event.acceptProposedAction()
+            restyle(self, drag="true")
+
+    def dragLeaveEvent(self, _event):
+        restyle(self, drag="false")
+
+    def dropEvent(self, event):
+        restyle(self, drag="false")
+        self.dropped.emit(event.mimeData().urls()[0].toLocalFile())
 
 
 class Workbench(QMainWindow):
@@ -390,37 +1049,34 @@ class Workbench(QMainWindow):
         self.jobs = jobs
         self.model_download = model_download
         self.system = jobs.system()
+        self.fonts = families()
         self.model_catalogs = {
             provider: executor.submit(available_models, provider)
             for provider, available in self.system["providers"].items()
             if available and provider in {"codex", "opencode"}
         }
         self.job_id = None
-        self.history_rows = None
+        self.composing = False
+        self.queue_rows = None
         self.activity_rows = None
         self.options = {"glossary": "", "translation_notes": "", "model": "", "fallback": "", "fallback_model": ""}
         self.setWindowTitle("Subtitle Workbench")
         screen = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(1260, screen.width() - 40), min(850, screen.height() - 60))
-        self.setMinimumSize(700, 480)
-
-        self.system_text = label(wrap=True)
-        header = row(heading("Subtitle Workbench", 20))
-        header.addStretch(1)
-        header.addWidget(self.system_text)
+        self.resize(min(1320, screen.width() - 40), min(880, screen.height() - 60))
+        self.setMinimumSize(860, 560)
 
         body = QSplitter()
-        body.addWidget(self.controls())
-        body.addWidget(self.workspace(executor))
+        body.addWidget(self.rail())
+        body.addWidget(self.main_area(executor))
         body.setChildrenCollapsible(False)
-        body.setSizes([355, 905])
+        body.setSizes([280, 1040])
         body.setStretchFactor(1, 1)
+        body.setHandleWidth(0)
 
-        root = QWidget()
+        root = QWidget(objectName="Base")
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(18, 14, 18, 12)
-        layout.setSpacing(12)
-        layout.addLayout(header)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.setSpacing(0)
         layout.addWidget(body, 1)
         self.setCentralWidget(root)
 
@@ -429,148 +1085,337 @@ class Workbench(QMainWindow):
         self.timer.timeout.connect(self.refresh)
         self.timer.start()
 
-    def controls(self):
+    # Layout ------------------------------------------------------------------
+
+    def rail(self):
         panel = QWidget()
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(0, 0, 8, 0)
+        layout.setContentsMargins(0, 8, 0, 10)
+        layout.setSpacing(4)
+        mark = QLabel()
+        mark.setPixmap(QIcon(str(BRAND / "mark.svg")).pixmap(28, 28))
+        wordmark = label("Subtitle Workbench")
+        wordmark.setObjectName("Wordmark")
+        brand = row(mark, wordmark, spacing=10)
+        brand.addStretch(1)
+        brand.setContentsMargins(18, 4, 12, 12)
+        layout.addLayout(brand)
+        self.new_button = NavButton("New job", self.compose, "add")
+        self.new_button.setCheckable(True)
+        nav = QVBoxLayout()
+        nav.setContentsMargins(8, 0, 8, 0)
+        nav.addWidget(self.new_button)
+        layout.addLayout(nav)
+        layout.addSpacing(10)
+        caption = label("Queue", role="section")
+        caption.setContentsMargins(20, 0, 12, 4)
+        layout.addWidget(caption)
+        self.queue = QListWidget(objectName="Queue", accessibleName="Job queue")
+        self.queue.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.queue.currentItemChanged.connect(self.select_job)
+        self.queue.itemClicked.connect(lambda item: self.select_job(item, None))
+        layout.addWidget(self.queue, 1)
+        self.queue_empty = label("Jobs you start appear here, newest first.", role="faint", wrap=True)
+        self.queue_empty.setContentsMargins(20, 0, 16, 0)
+        layout.addWidget(self.queue_empty)
+        layout.addStretch(0)
+        footer = QVBoxLayout()
+        footer.setContentsMargins(8, 6, 8, 0)
+        footer.setSpacing(2)
+        self.tools = NavButton("", self.show_tools)
+        self.tools.set_muted(True)
+        footer.addWidget(self.tools)
+        footer.addWidget(NavButton("Settings", self.open_settings, "settings"))
+        layout.addLayout(footer)
+        panel.setMinimumWidth(260)
+        return panel
 
-        self.model_panel = QGroupBox("Whisper large-v3-turbo")
-        self.model_status = label(wrap=True)
-        self.model_progress = QProgressBar(accessibleName="Model setup progress")
-        self.model_get = button("Download model", self.download_model)
-        self.model_import = button("Use existing file…", self.import_model)
-        model_layout = QVBoxLayout(self.model_panel)
-        model_layout.addWidget(self.model_status)
-        model_layout.addWidget(self.model_progress)
-        model_layout.addLayout(row(self.model_get, self.model_import))
-        layout.addWidget(self.model_panel)
+    def main_area(self, executor):
+        area = QFrame(objectName="Sheet")
+        layout = QVBoxLayout(area)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        strip_holder = QVBoxLayout()
+        strip_holder.setContentsMargins(24, 16, 24, 0)
+        strip_holder.addWidget(self.setup_strip())
+        layout.addLayout(strip_holder)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(scroll(self.new_job_page()))
+        self.pages.addWidget(self.job_page(executor))
+        layout.addWidget(self.pages, 1)
+        return area
 
-        new_job = QGroupBox("New job")
-        form = QFormLayout(new_job)
-        self.media_path = QLineEdit(placeholderText="Paste a local file path")
-        form.addRow("Video or audio file", row(self.media_path, button("Browse…", self.browse)))
-        self.media_path.setAccessibleName("Video or audio file")
+    def setup_strip(self):
+        self.strip = QWidget(objectName="SetupStrip")
+        layout = QHBoxLayout(self.strip)
+        layout.setContentsMargins(16, 10, 12, 10)
+        layout.setSpacing(8)
+        text = QVBoxLayout()
+        text.setSpacing(6)
+        self.strip_text = label(wrap=True)
+        self.model_progress = QProgressBar(textVisible=False, accessibleName="Model download progress")
+        self.model_progress.setProperty("role", "download")
+        text.addWidget(self.strip_text)
+        text.addWidget(self.model_progress)
+        layout.addLayout(text, 1)
+        self.model_get = button("Download model", self.download_model, "primary", "download")
+        self.model_import = button("Use a file I already have…", self.import_model)
+        layout.addWidget(self.model_import)
+        layout.addWidget(self.model_get)
+        return self.strip
+
+    def new_job_page(self):
+        page = QWidget()
+        outer = QHBoxLayout(page)
+        outer.setContentsMargins(40, 28, 40, 28)
+        column = QVBoxLayout()
+        column.setSpacing(16)
+        column.addWidget(label("New job", role="display"))
+        column.addWidget(label("Whisper transcribes the audio on this PC. If you choose a target language, "
+                               "the translator CLI you pick receives the transcript text.", role="muted", wrap=True))
+
+        self.file_well = FileWell()
+        self.file_well.dropped.connect(self.set_media)
+        well = QVBoxLayout(self.file_well)
+        well.setContentsMargins(20, 18, 20, 18)
+        well.setSpacing(6)
+        self.file_name = label("Drop a video or audio file here, or a folder of them")
+        self.file_name.setObjectName("FileName")
+        self.file_name.setWordWrap(True)
+        glyph = label("\ue714", role="icon")
+        glyph.setFixedWidth(40)
+        headline = row(glyph, self.file_name, spacing=10)
+        self.media_path = QLineEdit(placeholderText="or paste the full path of a file or folder", accessibleName="Video, audio, or folder")
+        self.media_path.textChanged.connect(self.show_media_name)
+        self.recursive = QCheckBox("Include subfolders")
+        self.recursive.toggled.connect(lambda: self.show_media_name(self.media_path.text()))
+        self.recursive.hide()
+        self.file_list = label(role="faint", wrap=True)
+        self.file_list.hide()
+        well.addLayout(headline)
+        self.file_list.setContentsMargins(50, 0, 0, 0)
+        well.addWidget(self.file_list)
+        well.addSpacing(4)
+        well.addLayout(row(self.media_path, button("Choose file…", self.browse, icon="file"),
+                           button("Choose folder…", self.browse_folder, icon="folder")))
+        well.addWidget(self.recursive)
+        column.addWidget(self.file_well)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(6)
         self.source = LanguageField([("Auto-detect", "auto"), *LANGUAGES])
-        self.target = LanguageField([LANGUAGES[0], ("Transcription only", ""), *LANGUAGES[1:]])
-        form.addRow("Audio language", self.source)
-        form.addRow("Translate into", self.target)
+        self.target = LanguageField([LANGUAGES[0], ("No translation", ""), *LANGUAGES[1:]])
         self.provider = select([
-            (name if self.system["providers"][key] else f"{name} (unavailable)", key) for key, name in PROVIDERS.items()
+            (name if self.system["providers"][key] else f"{name} (not installed)", key) for key, name in PROVIDERS.items()
         ])
-        preferred = next((key for key, available in self.system["providers"].items() if available), "claude")
-        self.provider.setCurrentIndex(self.provider.findData(preferred))
+        settings = self.jobs.settings()
+        preferred = settings["provider"] or next((key for key, available in self.system["providers"].items() if available), "claude")
+        self.provider.setCurrentIndex(max(0, self.provider.findData(preferred)))
+        self.options["model"] = settings["model"] if settings["provider"] == self.provider.currentData() else ""
         self.provider.currentIndexChanged.connect(lambda: self.options.update(model=""))
-        cli_label = label("Translation CLI")
-        cli_label.setBuddy(self.provider)
-        self.provider.setToolTip("The selected CLI receives transcript text and nearby OCR text when enabled.")
-        form.addRow(cli_label, self.provider)
+        self.provider.setToolTip("Receives the transcript text, plus burned-in text when you turn that on.")
+        self.mode = select(MODES)
+        self.mode.setCurrentIndex(max(0, self.mode.findData(settings["mode"])))
+        self.mode.setToolTip("Checking only flagged lines drafts everything with an offline translator first, "
+                             "so far fewer lines go to the AI. Needs a spoken language, not auto-detect.")
+        captions = []
+        for column_index, (text, field) in enumerate((("Spoken language", self.source), ("Translate into", self.target),
+                                                       ("Translator", self.provider))):
+            caption = label(text, role="muted")
+            caption.setBuddy(field)
+            captions.append(caption)
+            grid.addWidget(caption, 0, column_index)
+            grid.addWidget(field, 1, column_index, Qt.AlignmentFlag.AlignTop)
+            grid.setColumnStretch(column_index, 1)
+
+        mode_caption = label("How translation uses AI", role="muted")
+        mode_caption.setBuddy(self.mode)
+        grid.addWidget(mode_caption, 2, 0, 1, 3)
+        grid.addWidget(self.mode, 3, 0, 1, 2)
+        grid.setRowMinimumHeight(2, 26)
+        self.mode_hint = label("Offline drafts need the spoken language. With auto-detect, the AI translates every line.",
+                               role="faint", wrap=True)
+        grid.addWidget(self.mode_hint, 4, 0, 1, 3)
+
+        def update_hint():
+            self.mode_hint.setVisible(self.target.choice.currentData() != "" and self.mode.currentData() == "review"
+                                      and self.source.choice.currentData() == "auto")
+
+        for field in (self.mode, self.source.choice, self.target.choice):
+            field.currentIndexChanged.connect(update_hint)
+        update_hint()
 
         def toggle_provider():
             visible = self.target.choice.currentData() != ""
-            cli_label.setVisible(visible)
-            self.provider.setVisible(visible)
+            for widget in (captions[2], self.provider, mode_caption, self.mode):
+                widget.setVisible(visible)
 
         self.target.choice.currentIndexChanged.connect(toggle_provider)
-        self.gpu = QCheckBox("Use GPU for Whisper", checked=True)
-        self.ocr = QCheckBox("Read burned-in subtitles")
-        self.beside = QCheckBox("Save subtitles beside the source", checked=True)
+        column.addSpacing(6)
+        column.addLayout(grid)
+
+        self.gpu = QCheckBox("Use the GPU for Whisper", checked=True)
+        self.ocr = QCheckBox("Read burned-in subtitles for context and a timing check")
+        self.beside = QCheckBox("Save the subtitles next to the video", checked=True)
+        checks = QVBoxLayout()
+        checks.setSpacing(8)
         for control in (self.gpu, self.ocr, self.beside):
-            form.addRow(control)
-        form.addRow(button("Names and CLI settings…", self.edit_options))
-        self.start_button = button("Start job", self.create_job)
-        form.addRow(self.start_button)
-        layout.addWidget(new_job)
+            checks.addWidget(control)
+        column.addSpacing(4)
+        column.addLayout(checks)
 
-        history = QGroupBox("Job history")
-        self.history = QListWidget(accessibleName="Job history", alternatingRowColors=True)
-        self.history.setMinimumHeight(105)
-        self.history.currentItemChanged.connect(self.select_job)
-        history_layout = QVBoxLayout(history)
-        history_layout.addWidget(self.history)
-        history_layout.addWidget(button("Save total usage…", self.export_usage), alignment=Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(history, 1)
-        panel.setMinimumWidth(326)
-        return scroll(panel)
+        column.addSpacing(10)
+        column.addWidget(rule())
+        footer = QHBoxLayout()
+        footer.addWidget(button("Names and translator settings…", self.edit_options, "text"))
+        footer.addStretch(1)
+        self.cancel_button = button("Back to the job", self.leave_compose)
+        self.start_button = button("Start job", self.create_job, "primary", "play")
+        self.start_button.setMinimumWidth(130)
+        footer.addWidget(self.cancel_button)
+        footer.addWidget(self.start_button)
+        column.addLayout(footer)
+        column.addStretch(1)
 
-    def workspace(self, executor):
-        self.workspace_stack = QStackedWidget()
-        empty = QWidget()
-        welcome = QVBoxLayout(empty)
-        welcome.setContentsMargins(28, 24, 28, 24)
-        welcome.addStretch(1)
-        welcome.addWidget(heading("Start with a video or audio file", 18))
-        welcome.addWidget(label("Transcribe the audio, then review subtitle wording alongside frames from the scene.", wrap=True))
-        welcome.addWidget(button("Choose video or audio…", self.browse), alignment=Qt.AlignmentFlag.AlignLeft)
-        welcome.addStretch(2)
-        self.workspace_stack.addWidget(empty)
+        holder = QWidget()
+        holder.setLayout(column)
+        holder.setMaximumWidth(760)
+        outer.addWidget(holder, 1)
+        outer.addStretch(0)
+        return page
+
+    def job_page(self, executor):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(32, 24, 32, 12)
+        layout.setSpacing(14)
+
+        self.title = ElidedLabel(role="display", mode=Qt.TextElideMode.ElideMiddle)
+        self.pause = button("Pause job", self.pause_job, icon="pause")
+        self.resume = button("Resume job…", self.resume_job, "primary", "play")
+        head = QHBoxLayout()
+        head.addWidget(self.title, 1)
+        head.addWidget(self.pause, alignment=Qt.AlignmentFlag.AlignTop)
+        head.addWidget(self.resume, alignment=Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(head)
+
+        facts = QHBoxLayout()
+        facts.setSpacing(34)
+        self.facts = {}
+        for key, caption in (("status", "Status"), ("languages", "Languages"), ("length", "Length"),
+                             ("active", "Working time"), ("translator", "Translator")):
+            box = QVBoxLayout()
+            box.setSpacing(1)
+            box.addWidget(label(caption, role="fact-label"))
+            value = label(role="fact")
+            box.addWidget(value)
+            facts.addLayout(box)
+            self.facts[key] = value
+        facts.addStretch(1)
+        layout.addLayout(facts)
+
+        self.timeline = Timeline(self.fonts["display"])
+        layout.addSpacing(4)
+        layout.addWidget(self.timeline)
+        self.stage = label(wrap=True, role="muted")
+        self.count = label(role="timecode")
+        stage_row = row(self.stage)
+        stage_row.addWidget(self.count, alignment=Qt.AlignmentFlag.AlignRight)
+        stage_row.setStretch(0, 1)
+        layout.addLayout(stage_row)
+        self.job_error = label(wrap=True)
+        layout.addWidget(self.job_error)
 
         self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setDrawBase(False)
+        self.outputs = OutputsView(self.export_output)
         self.cue_review = CueReview(self.jobs, executor)
         self.usage = UsageView(self.export_report)
         self.activity = QPlainTextEdit(readOnly=True, accessibleName="Job activity")
-        self.tabs.addTab(self.overview(), "Overview")
-        self.tabs.addTab(scroll(self.cue_review), "Review a cue")
-        self.tabs.addTab(self.usage, "AI usage")
-        self.tabs.addTab(self.activity, "Activity")
-        self.workspace_stack.addWidget(self.tabs)
-        return self.workspace_stack
+        self.activity.setProperty("role", "log")
+        activity = QWidget()
+        activity_layout = QVBoxLayout(activity)
+        activity_layout.setContentsMargins(0, 16, 0, 8)
+        activity_layout.addWidget(self.activity)
+        self.tabs.addTab(scroll(self.outputs), "Subtitles")
+        self.tabs.addTab(scroll(self.cue_review), "Review cues")
+        self.tabs.addTab(self.usage, "Translator usage")
+        self.tabs.addTab(activity, "Activity")
+        self.tabs.currentChanged.connect(self.tab_opened)
+        layout.addWidget(self.tabs, 1)
+        return page
 
-    def overview(self):
-        panel = QWidget()
-        view = QVBoxLayout(panel)
-        view.setContentsMargins(18, 18, 18, 18)
-        self.title = heading("", 17)
-        self.job_details = label(wrap=True)
-        view.addWidget(self.title)
-        view.addWidget(self.job_details)
-
-        run = QGroupBox("Progress")
-        progress = QVBoxLayout(run)
-        self.pipeline = label(wrap=True)
-        self.stage = label(wrap=True)
-        self.progress = QProgressBar(accessibleName="Job progress")
-        self.job_error = label(wrap=True)
-        self.pause = button("Pause job", self.pause_job)
-        self.resume = button("Resume job…", self.resume_job)
-        progress.addWidget(self.pipeline)
-        progress.addWidget(self.stage)
-        progress.addWidget(self.progress)
-        progress.addWidget(self.job_error)
-        actions = row(self.pause, self.resume)
-        actions.addStretch(1)
-        progress.addLayout(actions)
-        view.addWidget(run)
-
-        exports = QGroupBox("Subtitles")
-        outputs = QVBoxLayout(exports)
-        self.output_info = label(wrap=True)
-        output_row = QHBoxLayout()
-        self.exports = {}
-        for key, name in (("source", "Original SRT…"), ("translated", "Translated SRT…"), ("alignment", "Timing comparison…")):
-            self.exports[key] = button(name, lambda checked=False, kind=key: self.export_output(kind))
-            output_row.addWidget(self.exports[key])
-        output_row.addStretch(1)
-        outputs.addLayout(output_row)
-        outputs.addWidget(self.output_info)
-        view.addWidget(exports)
-        view.addStretch(1)
-        return scroll(panel)
+    # Behaviour ---------------------------------------------------------------
 
     def show_error(self, exc):
         QMessageBox.warning(self, "Subtitle Workbench", redact(exc))
 
+    def open_settings(self):
+        dialog = SettingsDialog(self, self.jobs, self.system["providers"], self.models_for)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            settings = self.jobs.settings()
+            if settings["provider"]:
+                self.provider.setCurrentIndex(max(0, self.provider.findData(settings["provider"])))
+                self.options["model"] = settings["model"]
+            self.mode.setCurrentIndex(max(0, self.mode.findData(settings["mode"])))
+            self.statusBar().showMessage("Settings saved. New jobs use these defaults.", 5000)
+        self.queue_rows = None
+        self.refresh()
+
+    def compose(self):
+        self.composing = True
+        self.refresh()
+
+    def leave_compose(self):
+        self.composing = False
+        self.refresh()
+
+    def set_media(self, path):
+        if not Path(path).is_dir() and Path(path).suffix.lower() not in MEDIA_SUFFIXES:
+            self.statusBar().showMessage("That file type may not have an audio track Whisper can read.", 6000)
+        self.media_path.setText(path)
+        self.start_button.setFocus()
+
+    def show_media_name(self, text):
+        path = Path(text.strip().strip('"')) if text.strip() else None
+        folder = bool(path and path.is_dir())
+        self.recursive.setVisible(folder)
+        self.file_list.setVisible(folder)
+        if not path:
+            self.file_name.setText("Drop a video or audio file here, or a folder of them")
+        elif folder:
+            files = media_in(path, self.recursive.isChecked())
+            self.file_name.setText(f"{path.name or path}: {len(files)} video and audio files")
+            names = ", ".join(file.name for file in files[:4])
+            self.file_list.setText(f"{names}, and {len(files) - 4} more" if len(files) > 4 else names or
+                                   "No video or audio files here. Try including subfolders.")
+            self.start_button.setText(f"Start {len(files)} jobs" if len(files) > 1 else "Start job")
+            return
+        else:
+            self.file_name.setText(path.name)
+        self.start_button.setText("Start job")
+
+    def browse_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Choose a folder of videos")
+        if folder:
+            self.media_path.setText(folder)
+            self.start_button.setFocus()
+
     def browse(self):
         path, _ = QFileDialog.getOpenFileName(self, "Choose video or audio", "", MEDIA_FILTER)
         if path:
-            self.media_path.setText(path)
-            self.start_button.setFocus()
+            self.set_media(path)
 
     def edit_options(self):
-        dialog = QDialog(self, windowTitle="Names and CLI settings")
-        dialog.resize(530, 390)
+        dialog = QDialog(self, windowTitle="Names and translator settings")
+        dialog.resize(560, 440)
         layout = QFormLayout(dialog)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setVerticalSpacing(10)
         glossary = QPlainTextEdit(self.options["glossary"], placeholderText="Yağmur\nMelek")
-        glossary.setToolTip("One name per line. Use Name = preferred spelling as needed. Nearby names.json is also loaded.")
+        glossary.setToolTip("One name per line. Write Name = preferred spelling where needed. A names.json next to the video is also loaded.")
         notes = QPlainTextEdit(self.options["translation_notes"], placeholderText="Preferred wording, dialect, or scene context")
         layout.addRow("Character names", glossary)
         layout.addRow("Translation notes", notes)
@@ -584,12 +1429,13 @@ class Workbench(QMainWindow):
 
     def dialog_buttons(self, dialog):
         controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        controls.button(QDialogButtonBox.StandardButton.Ok).setProperty("variant", "primary")
         controls.accepted.connect(dialog.accept)
         controls.rejected.connect(dialog.reject)
         return controls
 
     def models_for(self, provider):
-        if provider == "claude":
+        if provider in {"claude", "t3code"}:
             return available_models(provider)
         lookup = self.model_catalogs.get(provider)
         return lookup.result() if lookup is not None and lookup.done() else ()
@@ -601,64 +1447,116 @@ class Workbench(QMainWindow):
                 **self.options, "video": self.media_path.text(), "source": self.source.value(), "target": target,
                 "provider": self.provider.currentData() if target else "",
                 "fallback": self.options["fallback"] if target else "", "gpu": self.gpu.isChecked(),
-                "ocr": self.ocr.isChecked(), "beside": self.beside.isChecked(),
+                "ocr": self.ocr.isChecked(), "beside": self.beside.isChecked(), "mode": self.mode.currentData(),
             }
-            self.job_id = self.jobs.create(data)["id"]
+            location = Path(data["video"].strip().strip('"')) if data["video"].strip() else None
+            if location and location.is_dir():
+                files = media_in(location, self.recursive.isChecked())
+                if not files:
+                    raise ValueError("That folder has no video or audio files.")
+                existing = {(job["video"], job["target"]) for job in self.jobs.list_full() if job["status"] != "failed"}
+                queued, skipped = None, 0
+                for file in files:
+                    if (str(file.resolve()), target) in existing:
+                        skipped += 1
+                        continue
+                    created = self.jobs.create({**data, "video": str(file)})
+                    queued = queued or created["id"]
+                if queued is None:
+                    raise ValueError("Every file in that folder already has a job for this language.")
+                self.job_id = queued
+                self.statusBar().showMessage(
+                    f"Queued {len(files) - skipped} jobs" + (f". Skipped {skipped} that already have one." if skipped else "."), 8000)
+            else:
+                self.job_id = self.jobs.create(data)["id"]
         except UI_ERRORS as exc:
             self.show_error(exc)
         else:
+            self.composing = False
+            self.media_path.clear()
             self.refresh()
             self.tabs.setCurrentIndex(0)
 
     def select_job(self, item, _previous):
         if item is not None:
             self.job_id = item.data(Qt.ItemDataRole.UserRole)
+            self.composing = False
             self.refresh()
 
     def selected_job(self):
         with self.jobs.lock:
             return self.jobs.view(self.jobs.get(self.job_id))
 
+    def tab_opened(self, index):
+        if index == 1 and self.cue_review.cue_id is None and self.cue_review.number.maximum() > 1:
+            self.cue_review.load()
+
     def refresh(self):
         try:
-            self.refresh_model()
+            self.refresh_system()
             jobs = self.jobs.list()
-            if self.job_id is None and jobs:
-                self.job_id = jobs[0]["id"]
-            self.refresh_history(jobs)
-            self.workspace_stack.setCurrentIndex(int(self.job_id is not None))
-            if self.job_id is not None:
+            if self.job_id not in {job["id"] for job in jobs}:
+                self.job_id = jobs[0]["id"] if jobs else None
+            self.refresh_queue(jobs)
+            showing_job = self.job_id is not None and not self.composing
+            self.pages.setCurrentIndex(int(showing_job))
+            self.cancel_button.setVisible(self.job_id is not None)
+            self.new_button.setChecked(not showing_job)
+            if showing_job:
                 self.show_job(self.selected_job())
         except UI_ERRORS as exc:
-            self.system_text.setText(redact(exc))
+            self.statusBar().showMessage(redact(exc), 8000)
 
-    def refresh_model(self):
+    def refresh_system(self):
         system = self.system
+        model = None
         if not system["model_ready"]:
             model = self.model_download.status()
             system["model_ready"] = model["state"] == "ready"
+        missing = [name for key, name in (("ffmpeg_ready", "FFmpeg"), ("whisper_ready", "whisper-cli")) if not system[key]]
+        tools = [("Whisper", system["whisper_ready"]), ("Whisper model", system["model_ready"]), ("FFmpeg", system["ffmpeg_ready"])]
+        translators = [name for key, name in PROVIDERS.items() if system["providers"].get(key)]
+        ready = all(state for _, state in tools)
+        state = (ready, tuple(tools), tuple(translators))
+        if state != getattr(self, "tools_state", None):
+            self.tools_state = state
+            self.tools.setText("Ready to transcribe" if ready else "Setup needed")
+            self.tools.setIcon(dot_icon(COLORS["green"] if ready else COLORS["yellow"]))
+            self.tools.setToolTip("\n".join(
+                [f"{name}: {'ready' if ok else 'missing'}" for name, ok in tools]
+                + [f"Translators: {', '.join(translators) or 'none found'}"]))
+        needs_model = model is not None and not system["model_ready"]
+        self.strip.setVisible(bool(missing) or needs_model)
+        if not (missing or needs_model):
+            return
+        lines = []
+        if missing:
+            lines.append(f"{' and '.join(missing)} not found. Install it and restart, or set its path in config.json.")
+        transferring = False
+        if needs_model:
             transferring = model["state"] == "downloading"
             mib = 1024 ** 2
-            self.model_status.setText(model["error"] or (
-                f"{model['received_bytes'] / mib:.0f} of {model['total_bytes'] / mib:.0f} MiB"
-                if transferring else f"Model required · {model['total_bytes'] / 1024 ** 3:.2f} GiB"
-            ))
-            self.model_progress.setVisible(transferring)
+            if model["error"]:
+                lines.append(model["error"])
+            elif transferring:
+                lines.append(f"Downloading the Whisper model: {model['received_bytes'] / mib:,.0f} of {model['total_bytes'] / mib:,.0f} MiB")
+            else:
+                lines.append(f"Transcription needs the Whisper large-v3-turbo model ({model['total_bytes'] / 1024 ** 3:.2f} GiB).")
             self.model_progress.setRange(0, 1000)
             self.model_progress.setValue(round(1000 * model["received_bytes"] / max(model["total_bytes"], 1)))
-            self.model_get.setEnabled(not transferring)
-            self.model_import.setEnabled(not transferring)
-        self.model_panel.setVisible(not system["model_ready"])
-        missing = [name for key, name in (("ffmpeg_ready", "FFmpeg"), ("whisper_ready", "whisper-cli"), ("model_ready", "Whisper model")) if not system[key]]
-        installed = [PROVIDERS[key] for key, available in system["providers"].items() if available]
-        self.system_text.setText(
-            "Setup required · " + ", ".join(missing) if missing else "Whisper ready · " + (", ".join(installed) or "No translation CLI found")
-        )
+        self.strip_text.setText("\n".join(lines))
+        self.model_progress.setVisible(transferring)
+        for control in (self.model_get, self.model_import):
+            control.setVisible(needs_model)
+            control.setEnabled(not transferring)
+
+    def show_tools(self):
+        QMessageBox.information(self, "Tools", self.tools.toolTip())
 
     def download_model(self):
         try:
             self.model_download.start()
-            self.refresh_model()
+            self.refresh_system()
         except UI_ERRORS as exc:
             self.show_error(exc)
 
@@ -667,73 +1565,92 @@ class Workbench(QMainWindow):
         if source:
             try:
                 self.model_download.install_local(Path(source))
-                self.refresh_model()
+                self.refresh_system()
             except UI_ERRORS as exc:
                 self.show_error(exc)
 
-    def refresh_history(self, jobs):
-        rows = [(job["id"], job["title"], job["status"]) for job in jobs]
-        if rows == self.history_rows and (item := self.history.currentItem()) and item.data(Qt.ItemDataRole.UserRole) == self.job_id:
+    def refresh_queue(self, jobs):
+        self.queue_empty.setVisible(not jobs)
+        rows = [(job["id"], job["title"], job["status"], job["done"], job["total"], relative_time(job["created"])) for job in jobs]
+        selected = None if self.composing else self.job_id
+        item = self.queue.currentItem()
+        current = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if rows == self.queue_rows and current == selected:
             return
-        self.history_rows = rows
-        self.history.blockSignals(True)
+        self.queue_rows = rows
+        self.queue.blockSignals(True)
         try:
-            self.history.clear()
-            for job_id, title, status in rows:
-                item = QListWidgetItem(f"{title}  ·  {STATUSES.get(status, status)}")
-                item.setToolTip(title)
-                item.setData(Qt.ItemDataRole.UserRole, job_id)
-                self.history.addItem(item)
-                if job_id == self.job_id:
-                    self.history.setCurrentItem(item)
+            self.queue.clear()
+            for job in jobs:
+                item = QListWidgetItem()
+                item.setToolTip(job["title"])
+                item.setData(Qt.ItemDataRole.UserRole, job["id"])
+                item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{job['title']}, {STATUSES.get(job['status'], job['status'])}")
+                widget = QueueRow(job, job["id"] == selected)
+                item.setSizeHint(widget.sizeHint())
+                self.queue.addItem(item)
+                self.queue.setItemWidget(item, widget)
+                if job["id"] == selected:
+                    self.queue.setCurrentItem(item)
         finally:
-            self.history.blockSignals(False)
+            self.queue.blockSignals(False)
 
     def show_job(self, job):
+        status = job["status"]
         self.title.setText(job["title"])
+        self.title.setToolTip(job["video"])
         elapsed = job["active_seconds"] + (time.time() - job["started"] if job["started"] else 0)
-        source = "Auto-detect" if job["source"] == "auto" else job["source"].upper()
-        language = f"{source} → {job['target'].upper()}" if job["target"] else source
-        self.job_details.setText(f"{STATUSES[job['status']]}  ·  {language}  ·  {duration(job['duration'])} media  ·  {duration(elapsed)} active")
-        steps = [("inspect", "Inspect"), ("transcribe", "Whisper")]
+        target = language_name(job["target"]) if job["target"] else "no translation"
+        values = {
+            "status": STATUSES.get(status, status), "languages": f"{language_name(job['source'])} → {target}",
+            "length": duration(job["duration"]) if job["duration"] else "—", "active": duration(elapsed),
+            "translator": PROVIDERS.get(job.get("provider"), "—") if job["target"] else "—",
+        }
+        for key, value in values.items():
+            self.facts[key].setText(value)
+        if self.facts["status"].property("status") != STATUS_TONES.get(status):
+            restyle(self.facts["status"], status=STATUS_TONES.get(status, "muted"))
+
+        steps = [("inspect", "Inspect"), ("transcribe", "Transcribe")]
         if job["ocr"]:
-            steps.append(("ocr", "Read burned text"))
+            steps.append(("ocr", "Read burned-in text"))
         if job["target"]:
             steps.append(("translate", "Translate"))
         steps.append(("export", "Export"))
-        self.pipeline.setText("  ›  ".join(f"[{title}]" if stage == job["stage"] and job["status"] != "complete" else title for stage, title in steps))
-        self.stage.setText(job["detail"])
-        self.progress.setRange(0, max(1, job["total"]))
-        self.progress.setValue(job["total"] if job["status"] == "complete" else job["done"])
-        self.job_error.setText(job["error"] or "")
-        self.job_error.setVisible(bool(job["error"]))
-        self.pause.setVisible(job["status"] in {"queued", "running"})
-        self.resume.setVisible(job["status"] in {"paused", "failed"})
-        self.show_outputs(job)
+        self.timeline.set_state(steps, job["stage"], status, job["done"], max(1, job["total"]))
+        total = max(1, job["total"])
+        done = total if status == "complete" else min(job["done"], total)
+        if status == "failed":
+            step = dict(steps).get(job["stage"], "a step")
+            self.stage.setText(f"Stopped during {step.lower()}. Fix the problem below, then resume the job.")
+            self.count.setText("")
+        else:
+            self.stage.setText(job["detail"])
+            self.count.setText(f"{done} of {total}" if total > 1 else "")
+
+        error = job["error"] or ""
+        shown = short_error(error)
+        kind = "error" if status == "failed" else "hold"
+        if shown != self.job_error.text() or self.job_error.property("note") != kind:
+            self.job_error.setText(shown)
+            self.job_error.setToolTip(error if shown != error else "")
+            self.job_error.setProperty("note", kind)
+            set_note(self.job_error, kind)
+        self.job_error.setVisible(bool(error))
+        self.pause.setVisible(status in {"queued", "running"})
+        self.resume.setVisible(status in {"paused", "failed"})
+
+        self.outputs.show_job(job)
         self.cue_review.show_job(job)
         self.tabs.setTabEnabled(1, bool(job["cues"]))
         self.usage.show_job(job)
-        log = job["log"][-40:]
+        log = job["log"][-60:]
         state = (job["id"], log)
         if state != self.activity_rows:
             self.activity_rows = state
             self.activity.setPlainText("\n".join(
-                f"{datetime.fromtimestamp(entry['time']):%H:%M:%S}  {entry['text']}" for entry in reversed(log)
-            ) or "No activity yet.")
-
-    def show_outputs(self, job):
-        for key, control in self.exports.items():
-            control.setEnabled(bool(job["alignment"] if key == "alignment" else job["outputs"].get(key)))
-        details = [f"{job['cues']:,} cues" if job["cues"] else "Tracks appear as soon as they’re available."]
-        if alignment := job["alignment"]:
-            details.append(f"{alignment['matched']} close matches across {job['ocr_cues']} OCR cues. {alignment['over_2_seconds']} start over 2 seconds apart.")
-        if job["flags"]:
-            details.append(f"{len(job['flags'])} name mentions flagged. Cue IDs are in the job report.")
-        elif job["names_count"]:
-            details.append(f"{job['names_count']} glossary entries loaded.")
-        if job["exported"]:
-            details.append("Saved beside the source: " + ", ".join(Path(path).name for path in job["exported"].values()))
-        self.output_info.setText("\n".join(details))
+                f"{datetime.fromtimestamp(entry['time']):%H:%M:%S}    {entry['text']}" for entry in reversed(log)
+            ) or "Nothing has happened on this job yet.")
 
     def pause_job(self):
         try:
@@ -746,10 +1663,13 @@ class Workbench(QMainWindow):
         job = self.selected_job()
         dialog = QDialog(self, windowTitle="Resume job")
         layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+        layout.addWidget(label("Finished stages are kept. You can switch translator before continuing.", role="muted", wrap=True))
         options = TranslationOptions(self.system["providers"], job, self.models_for, primary=True)
         if job["target"]:
             layout.addWidget(options)
-        skip = QCheckBox("Skip OCR for this job")
+        skip = QCheckBox("Skip reading burned-in subtitles")
         layout.addWidget(skip)
         layout.addWidget(self.dialog_buttons(dialog))
         if dialog.exec() == QDialog.DialogCode.Accepted:
@@ -764,7 +1684,7 @@ class Workbench(QMainWindow):
         try:
             name, contents = self.jobs.output(self.job_id, kind)
             file_filter = "JSON files (*.json)" if kind == "alignment" else "SubRip subtitles (*.srt)"
-            destination, _ = QFileDialog.getSaveFileName(self, "Save output", name, file_filter)
+            destination, _ = QFileDialog.getSaveFileName(self, "Save subtitles", name, file_filter)
             if destination:
                 Path(destination).write_bytes(contents)
                 self.statusBar().showMessage(f"Saved {destination}", 5000)
@@ -790,8 +1710,14 @@ class Workbench(QMainWindow):
 
 
 def show(jobs, model_download):
+    if sys.platform == "win32":
+        # Own taskbar identity, so Windows shows this app's icon rather than Python's.
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SubtitleWorkbench.Desktop")
     application = QApplication(["Subtitle Workbench"])
     application.setApplicationName("Subtitle Workbench")
+    application.setWindowIcon(QIcon(str(BRAND / "mark.svg")))
+    apply_theme(application)
     executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="scene-frame")
     try:
         window = Workbench(jobs, model_download, executor)
