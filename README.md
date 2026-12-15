@@ -2,11 +2,17 @@
 
 Generate timed SubRip subtitles from local video or audio. Whisper runs locally and can use a GPU. Optional OCR reads burned-in text for context, and Claude Code, Codex, OpenCode, or a custom CLI can translate the transcript. The dashboard tracks progress, keeps checkpoints, and lets you review wording against frames from the scene.
 
-## Get started
+## Install on Windows
+
+Run the Windows x64 setup executable and open **Subtitle Workbench** from the Start menu. The installer includes the Python runtime, FFmpeg, the Vulkan build of whisper.cpp, and OCR dependencies. On first run, choose **Download** for the Whisper model, or **Use existing file** to import an official large-v3-turbo model. Translation CLIs are installed and signed in separately. The installed app stores jobs, configuration, and the model under `%LOCALAPPDATA%\SubtitleWorkbench\data`.
+
+## Run from source
 
 1. Install Python 3.11 or newer and [FFmpeg](https://ffmpeg.org/download.html). Put both `ffmpeg` and `ffprobe` on PATH.
 2. Install or build [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and download a multilingual model such as [Whisper large-v3-turbo](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3-turbo.bin). For an AMD GPU, build whisper.cpp with `-DGGML_VULKAN=ON`. Place the executable and any accompanying libraries under `.runtime/whisper/` and the model at `.runtime/models/ggml-large-v3-turbo.bin`, or set their paths in `.workbench/config.json` using the example below.
 3. For burned-in subtitle OCR, create a virtual environment with `python -m venv .venv` and install `requirements-ocr.txt` using that environment's Python. If you plan to translate, install and sign in to your preferred CLI.
+
+Install the dashboard dependencies with `python -m pip install -r requirements.txt` before starting from source.
 
 ## Run a job
 
@@ -61,3 +67,14 @@ python monitor.py resume JOB_ID --provider codex
 ```
 
 Replace `JOB_ID` with an ID from the list. `watch` emits status changes until the job completes, pauses, or fails. Reports contain recorded attempts, wall time, available token and cache counters, reported cost, and quota data when the CLI returns it. Missing counters stay blank. CLI-reported cost estimates may differ from billing.
+
+## Build the Windows installer
+
+Install [Inno Setup 6](https://jrsoftware.org/isinfo.php), a Vulkan-enabled Windows x64 build of whisper.cpp, and Windows x64 FFmpeg. Create the virtual environment, then run:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-ocr.txt -r windows\requirements-build.txt
+.\windows\build.ps1 -WhisperLicense C:/src/whisper.cpp/LICENSE
+```
+
+The build uses the Whisper binaries in `.runtime/whisper` and FFmpeg on PATH. Run `Get-Help .\windows\build.ps1 -Parameter *` to see the overrides for tool paths and license files. The installer and its SHA-256 checksum appear in `dist/installer`. The build includes license files from the specified Whisper and FFmpeg installations.

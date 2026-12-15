@@ -3,23 +3,33 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="workbench-token" content="__WORKBENCH_TOKEN__">
+  <meta name="workbench-token" content="{{ token }}">
   <title>Subtitle Workbench</title>
-  <link rel="stylesheet" href="/style.css">
-  <script src="/ui.js" defer></script>
+  <link rel="stylesheet" href="./assets/style.css">
+  <script src="./assets/ui.js" defer></script>
 </head>
 <body>
   <header class="masthead">
     <div class="wrap masthead-inner">
-      <div>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
         <h1>Subtitle Workbench</h1>
-        <p>Transcribe locally. Translate with the CLI you choose.</p>
       </div>
       <div id="system-status" class="system" role="status">Checking tools…</div>
     </div>
   </header>
   <main class="wrap layout">
     <aside aria-label="Job controls">
+      <section class="panel setup" id="model-setup" hidden>
+        <h2>Whisper model</h2>
+        <p class="hint">Install the large-v3-turbo model once to transcribe audio locally.</p>
+        <p id="model-status" class="hint" role="status"></p>
+        <progress id="model-progress" aria-label="Model setup progress" hidden></progress>
+        <div class="actions">
+          <button class="button primary" type="button" id="model-download">Download</button>
+          <button class="button secondary" type="button" id="model-import">Use existing file</button>
+        </div>
+      </section>
       <section class="panel setup">
         <h2>New job</h2>
         <form id="job-form">
@@ -89,12 +99,21 @@
     </aside>
     <div id="main-view">
       <section class="panel empty" id="empty">
-        <div class="time-ruler" aria-hidden="true"><span>00:00</span><span>00:15</span><span>00:30</span><span>00:45</span></div>
-        <div class="cue-example" aria-hidden="true">
-          <span></span><span></span><span></span><span></span>
+        <div class="monitor">
+          <div class="monitor-screen">
+            <h2>Start with a video</h2>
+            <p>Transcribe the audio, then review the subtitle text alongside frames from the scene.</p>
+            <button type="button" id="empty-browse" class="button primary">Choose video or audio</button>
+          </div>
+          <div class="monitor-controls" aria-hidden="true">
+            <span class="mono">00:00:00</span><span class="monitor-track"><i></i></span>
+          </div>
         </div>
-        <h2>Start a subtitle job</h2>
-        <p>Choose a file to see transcription, translation, and usage as the job runs.</p>
+        <div class="workspace-steps" aria-label="Job workflow">
+          <span>Transcribe audio</span>
+          <span>Translate cues</span>
+          <span>Review and export</span>
+        </div>
       </section>
       <div id="job-view" hidden>
         <section class="panel run">

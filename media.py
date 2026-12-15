@@ -741,14 +741,12 @@ def scan_burned(
         except (OSError, json.JSONDecodeError, RuntimeError):
             pass
 
-    ocr_python = _find_ocr_python()
-    worker_script = Path(__file__).resolve().with_name("scan_text.py")
-    if not worker_script.is_file():
-        raise RuntimeError(f"OCR worker script not found: {worker_script}")
-
+    if getattr(sys, "frozen", False):
+        worker = [os.fspath(Path(sys.executable).with_name("SubtitleWorkbenchWorker.exe")), "--ocr-worker"]
+    else:
+        worker = [_find_ocr_python(), os.fspath(Path(__file__).resolve().with_name("scan_text.py"))]
     args = [
-        ocr_python,
-        os.fspath(worker_script),
+        *worker,
         video_str,
         os.fspath(out_json),
         "--ffmpeg",

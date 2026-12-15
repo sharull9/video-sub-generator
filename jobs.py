@@ -39,7 +39,9 @@ def discover_config(data):
     if not Path(defaults["whisper"]).is_file():
         defaults["whisper"] = shutil.which("whisper-cli") or str(WORKSPACE / "whisper.cpp" / "build" / "bin" / executable)
     if not Path(defaults["whisper_model"]).is_file():
-        defaults["whisper_model"] = str(WORKSPACE / "models" / "ggml-large-v3-turbo.bin")
+        profile_model = data / "models" / "ggml-large-v3-turbo.bin"
+        workspace_model = WORKSPACE / "models" / "ggml-large-v3-turbo.bin"
+        defaults["whisper_model"] = str(workspace_model if workspace_model.is_file() else profile_model)
     path = data / "config.json"
     if path.exists():
         values = read_json(path)

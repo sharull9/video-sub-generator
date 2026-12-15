@@ -10,6 +10,8 @@ let lastJob = null;
 let historySignature = "";
 let activitySignature = "";
 let system;
+let choosingModel = false;
+let modelReady = false;
 let reviewedCue = null;
 
 function element(tag, text, className) {
@@ -39,6 +41,7 @@ function errorAt(id, message) {
 
 function providerSelect(id, fallback) {
   const select = byId(id);
+  select.replaceChildren();
   if (fallback) select.append(new Option("None", ""));
   for (const [key, label] of Object.entries(providers)) {
     const available = system.providers[key];
@@ -50,6 +53,7 @@ function providerSelect(id, fallback) {
 
 async function checkSystem() {
   system = await api("/api/system");
+  modelReady = system.model_ready;
   for (const id of ["provider", "resume-provider"]) providerSelect(id, false);
   for (const id of ["fallback", "resume-fallback"]) providerSelect(id, true);
   const missing = [];
@@ -61,6 +65,53 @@ async function checkSystem() {
     ? `Setup required: ${missing.join(", ")}`
     : `Whisper ready${installed.length ? "  /  " + installed.join(", ") : "  /  No translation CLI found"}`;
 }
+
+async function updateModelSetup() {
+  if (!system || modelReady) return;
+  const model = await api("/api/model");
+  const section = byId("model-setup");
+  section.hidden = false;
+  const transferring = model.state === "downloading";
+  byId("model-download").disabled = transferring || choosingModel;
+  byId("model-import").disabled = transferring || choosingModel;
+  const progress = byId("model-progress");
+  const status = byId("model-status");
+  const mib = bytes => (bytes / 1048576).toFixed(0);
+  progress.hidden = !transferring;
+  progress.max = model.total_bytes || 1;
+  progress.value = model.received_bytes || 0;
+  status.textContent = model.error || (transferring
+    ? mib(model.received_bytes) + " of " + mib(model.total_bytes) + " MiB"
+    : "About " + (model.total_bytes / 1073741824).toFixed(2) + " GiB");
+  if (model.state === "ready") {
+    modelReady = true;
+    section.hidden = true;
+    const systemStatus = byId("system-status");
+    if (system.ffmpeg_ready && system.whisper_ready) systemStatus.textContent = "Whisper ready";
+  }
+}
+
+async function acquireModel(importFile) {
+  choosingModel = true;
+  byId("model-download").disabled = byId("model-import").disabled = true;
+  try {
+    let body = {};
+    if (importFile) {
+      const selection = await api("/api/pick", { kind: "model" });
+      if (!selection.path) return;
+      body = selection;
+    }
+    await api("/api/model", body);
+  } catch (error) {
+    byId("model-status").textContent = error.message;
+  } finally {
+    choosingModel = false;
+    await updateModelSetup();
+  }
+}
+
+byId("model-download").addEventListener("click", () => acquireModel(false));
+byId("model-import").addEventListener("click", () => acquireModel(true));
 
 function languageField(id) {
   const raw = byId(id).value;
@@ -303,6 +354,7 @@ async function refresh() {
   }
 }
 
+byId("empty-browse").addEventListener("click", () => byId("browse").click());
 byId("source").addEventListener("change", showLanguageInputs);
 byId("target").addEventListener("change", showLanguageInputs);
 byId("browse").addEventListener("click", async event => {
@@ -397,8 +449,21 @@ byId("resume").addEventListener("click", event => updateJob("resume", {
 
 async function monitor() {
   await refresh();
+  try {
+    await updateModelSetup();
+  } catch (error) {
+    byId("model-status").textContent = error.message;
+  }
   window.setTimeout(monitor, 1700);
 }
 
-checkSystem().catch(error => { byId("system-status").textContent = error.message; });
-monitor();
+if (location.protocol === "file:") {
+  byId("system-status").textContent = "Open Subtitle Workbench to connect";
+  byId("empty-browse").hidden = true;
+  byId("start").disabled = true;
+  byId("browse").disabled = true;
+  byId("empty").querySelector("p").textContent = "Launch the installed app or run app.py to use the dashboard.";
+} else {
+  checkSystem().catch(error => { byId("system-status").textContent = error.message; });
+  monitor();
+}
