@@ -1,15 +1,15 @@
 """Run Subtitle Workbench's local Flask dashboard."""
 import argparse
-from contextlib import contextmanager
 import hmac
-from io import BytesIO
 import os
-from pathlib import Path
 import secrets
 import subprocess
 import sys
 import threading
 import webbrowser
+from contextlib import contextmanager
+from io import BytesIO
+from pathlib import Path
 
 from flask import Flask, Response, abort, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException

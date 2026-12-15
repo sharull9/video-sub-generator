@@ -1,13 +1,13 @@
 """Shared entry point for the Windows launcher and console worker."""
 
 import sys
+from io import TextIOWrapper
 
 
 def main():
-    if sys.stdout is not None:
-        sys.stdout.reconfigure(encoding="utf-8")
-    if sys.stderr is not None:
-        sys.stderr.reconfigure(encoding="utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, TextIOWrapper):
+            stream.reconfigure(encoding="utf-8")
     if len(sys.argv) >= 2 and sys.argv[1] == "--ocr-worker":
         from scan_text import main as scan
         return scan(sys.argv[2:])
