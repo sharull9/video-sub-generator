@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="workbench-token" content="__WORKBENCH_TOKEN__">
+  <title>Subtitle Workbench</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/ui.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="wrap masthead-inner">
+      <div>
+        <h1>Subtitle Workbench</h1>
+        <p>Transcribe locally. Translate with the CLI you choose.</p>
+      </div>
+      <div id="system-status" class="system" role="status">Checking tools…</div>
+    </div>
+  </header>
+  <main class="wrap layout">
+    <aside aria-label="Job controls">
+      <section class="panel setup">
+        <h2>New job</h2>
+        <form id="job-form">
+          <label for="video">Video or audio file</label>
+          <div class="file-input">
+            <input id="video" name="video" placeholder="Paste a local file path" required>
+            <button type="button" id="browse" class="button secondary">Browse</button>
+          </div>
+          <div class="fields">
+            <div>
+              <label for="source">Audio language</label>
+              <select id="source" name="source">
+                <option value="auto">Auto-detect</option>
+                <option value="tr">Turkish</option><option value="en">English</option>
+                <option value="es">Spanish</option><option value="fr">French</option>
+                <option value="de">German</option><option value="ar">Arabic</option>
+                <option value="hi">Hindi</option><option value="ja">Japanese</option>
+                <option value="ko">Korean</option><option value="zh">Chinese</option>
+                <option value="other">Other…</option>
+              </select>
+              <input id="source-code" aria-label="Other audio language code" placeholder="Code, e.g. pt" hidden>
+            </div>
+            <div>
+              <label for="target">Translate into</label>
+              <select id="target" name="target">
+                <option value="en">English</option><option value="">Transcription only</option>
+                <option value="tr">Turkish</option><option value="es">Spanish</option>
+                <option value="fr">French</option><option value="de">German</option>
+                <option value="ar">Arabic</option><option value="hi">Hindi</option>
+                <option value="other">Other…</option>
+              </select>
+              <input id="target-code" aria-label="Other translation language code" placeholder="Code, e.g. pt-br" hidden>
+            </div>
+          </div>
+          <div id="translation-settings">
+            <label for="provider">Translation CLI</label>
+            <select id="provider" name="provider"></select>
+            <p class="hint">The selected CLI receives transcript text and nearby OCR text, when enabled.</p>
+          </div>
+          <div class="checks">
+            <label><input type="checkbox" name="gpu" checked> Use GPU for Whisper</label>
+            <label><input type="checkbox" name="ocr"> Read burned-in subtitles</label>
+            <label><input type="checkbox" name="beside" checked> Also save beside the video</label>
+          </div>
+          <details class="options">
+            <summary>Names and CLI settings</summary>
+            <label for="glossary">Character names</label>
+            <textarea name="glossary" id="glossary" rows="3" placeholder="Yağmur&#10;Melek"></textarea>
+            <p class="hint">Enter one name per line. Use <code>Name = preferred spelling</code> when needed. The app also reads a nearby <code>names.json</code>.</p>
+            <label for="translation-notes">Translation notes</label>
+            <textarea name="translation_notes" id="translation-notes" maxlength="4000" rows="2" placeholder="Preferred wording, dialect, or scene context"></textarea>
+            <label for="model">Model ID</label>
+            <input id="model" name="model" placeholder="CLI default">
+            <label for="fallback">Fallback CLI</label>
+            <select id="fallback" name="fallback"></select>
+            <label for="fallback-model">Fallback model ID</label>
+            <input id="fallback-model" name="fallback_model" placeholder="CLI default">
+          </details>
+          <button id="start" class="button primary" type="submit">Start job</button>
+          <p id="form-error" class="error" role="alert" hidden></p>
+        </form>
+      </section>
+      <section class="panel jobs">
+        <div class="section-heading"><h2>Job history</h2><a class="history-usage" href="/api/usage">Total usage</a></div>
+        <div id="job-list"><p class="hint">Your jobs will appear here.</p></div>
+      </section>
+    </aside>
+    <div id="main-view">
+      <section class="panel empty" id="empty">
+        <div class="time-ruler" aria-hidden="true"><span>00:00</span><span>00:15</span><span>00:30</span><span>00:45</span></div>
+        <div class="cue-example" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
+        </div>
+        <h2>Start a subtitle job</h2>
+        <p>Choose a file to see transcription, translation, and usage as the job runs.</p>
+      </section>
+      <div id="job-view" hidden>
+        <section class="panel run">
+          <div class="job-title">
+            <div><p id="job-language" class="meta"></p><h2 id="job-title"></h2></div>
+            <span id="job-status" class="status"></span>
+          </div>
+          <ol id="pipeline" class="pipeline" aria-label="Job stages"></ol>
+          <div class="progress-heading"><strong id="stage-detail"></strong><span id="stage-count" class="mono"></span></div>
+          <progress id="stage-progress" max="1" value="0" aria-label="Current stage progress"></progress>
+          <p id="job-error" class="error" role="status" hidden></p>
+          <div id="actions" class="actions">
+            <button class="button secondary" type="button" id="pause" hidden>Pause job</button>
+            <button class="button primary" type="button" id="resume" hidden>Resume job</button>
+          </div>
+          <details id="resume-options" class="options" hidden>
+            <summary>Change CLI or skip OCR</summary>
+            <div class="fields">
+              <div><label for="resume-provider">Translation CLI</label><select id="resume-provider"></select></div>
+              <div><label for="resume-model">Model ID</label><input id="resume-model" placeholder="CLI default"></div>
+              <div><label for="resume-fallback">Fallback CLI</label><select id="resume-fallback"></select></div>
+              <div><label for="resume-fallback-model">Fallback model ID</label><input id="resume-fallback-model" placeholder="CLI default"></div>
+            </div>
+            <label class="skip-ocr"><input type="checkbox" id="skip-ocr"> Skip OCR for this job</label>
+          </details>
+        </section>
+        <section class="panel results">
+          <div class="section-heading"><h2>Subtitles</h2><span id="cue-count" class="mono"></span></div>
+          <div id="outputs" class="outputs"></div>
+          <p id="alignment" class="hint"></p>
+          <p id="name-flags" class="hint"></p>
+          <p id="export-location" class="hint"></p>
+        </section>
+        <section class="panel review" id="scene-review" hidden>
+          <h2>Review a cue</h2>
+          <form id="cue-form" class="file-input">
+            <div><label for="cue-number">Cue number</label><input id="cue-number" type="number" min="1" step="1" required></div>
+            <button type="submit" class="button secondary">Show scene</button>
+          </form>
+          <div id="cue-review" hidden>
+            <div id="cue-frames" class="cue-frames"></div>
+            <dl id="cue-context"></dl>
+            <form id="cue-edit">
+              <label for="cue-translation">Translation</label>
+              <textarea id="cue-translation" rows="2" maxlength="1500" required></textarea>
+              <button type="submit" id="cue-save" class="button primary">Save translation</button>
+            </form>
+          </div>
+          <p id="cue-status" role="status" class="hint"></p>
+        </section>
+        <section class="panel usage">
+          <div class="section-heading"><h2>AI usage</h2><a id="report" class="button secondary">Download report</a></div>
+          <p id="usage-caption" class="hint"></p>
+          <div id="usage-table" class="table-scroll"></div>
+          <div id="quota"></div>
+        </section>
+        <section class="panel activity">
+          <div class="section-heading"><h2>Activity</h2><span id="elapsed" class="mono"></span></div>
+          <div id="activity-list"></div>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
