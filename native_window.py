@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -39,10 +40,12 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from jobs import MAX_PARALLEL
 from providers import available_models
 from theme import COLORS, STATUS_TONES, apply_theme, families, fluent_icon
 from workflow import redact, save_json
@@ -97,7 +100,7 @@ def dot_icon(color, size=16):
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QColor(color))
-    painter.drawEllipse(QRectF(size - 5, size - 5, 10, 10))
+    painter.drawEllipse(QRectF(size - 5, size - 3, 10, 10))  # 1 px low, like fluent_icon, to sit on the text's capitals
     painter.end()
     pixmap.setDevicePixelRatio(2)
     return QIcon(pixmap)
@@ -265,6 +268,13 @@ def relative_time(timestamp):
         days = int(delta // 86400)
         return "yesterday" if days == 1 else f"{days} days ago"
     return f"{datetime.fromtimestamp(timestamp):%d %b %Y}"
+
+
+def spoken_name(job):
+    """The spoken language, marked as detected when the user chose auto-detect."""
+    if job["source"] == "auto" and job.get("spoken"):
+        return f"{language_name(job['spoken'])} (detected)"
+    return language_name(job["source"])
 
 
 def language_name(code):
@@ -552,44 +562,165 @@ class Thumbnail(QLabel):
 
 # ── Queue rail ─────────────────────────────────────────────────────────────────
 
+WORKING = {"running", "pausing"}
+SETTLEABLE = {"complete", "failed", "paused"}
+
+
+def series_and_episode(job):
+    """Split a job into its folder (the series) and the episode name, like T3's project and thread title."""
+    folder = Path(job["video"]).parent.name
+    title = job["title"]
+    if folder and title.lower().startswith(folder.lower()):
+        rest = title[len(folder):].lstrip(" -–—_.")
+        if rest:
+            title = rest
+    return folder, title
+
+
 class QueueRow(QWidget):
-    def __init__(self, job, selected=False):
+    """Three lines, like a T3 Code thread: language chip, series and age; the episode; status and detail.
+
+    Hovering shows one quick action on the right: settle a finished job, or bring a settled one back.
+    """
+
+    def __init__(self, job, selected=False, on_settle=None):
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         status = job["status"]
-        title = ElidedLabel(job["title"], mode=Qt.TextElideMode.ElideMiddle)
+        folder, episode = series_and_episode(job)
+        spoken = job.get("spoken") or job["source"]
+        source = "AUTO" if spoken == "auto" else spoken.upper()
+        chip = label(f"{source} → {job['target'].upper()}" if job["target"] else f"{source} only")
+        chip.setObjectName("Chip")
+        chip.setFixedHeight(17)
+        chip.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        series = ElidedLabel(folder, role="faint")
+        age = label(relative_time(job["settled"] or job["updated"] or job["created"]), role="faint")
+        top = row(chip, series, age, spacing=6)
+        top.setStretch(1, 1)
+        title = ElidedLabel(episode, mode=Qt.TextElideMode.ElideMiddle)
         title.setObjectName("QueueTitle")
-        source = "Auto" if job["source"] == "auto" else job["source"].upper()
-        languages = f"{source} → {job['target'].upper()}" if job["target"] else f"{source} transcript"
-        meta = ElidedLabel(f"{languages}   {relative_time(job['created'])}", role="faint")
         word = label(STATUSES.get(status, status))
         word.setProperty("status", STATUS_TONES.get(status, "muted"))
-        progress = QProgressBar(textVisible=False)
-        progress.setRange(0, max(1, job["total"]))
-        progress.setValue(progress.maximum() if status == "complete" else min(job["done"], progress.maximum()))
-        progress.setProperty("tone", {"complete": "green", "failed": "red", "paused": "muted", "pausing": "muted", "queued": "muted"}.get(status, ""))
-        indicator = QFrame(objectName="Indicator")
-        indicator.setFixedSize(3, 18)
-        indicator.setVisible(selected)
-        text = QVBoxLayout()
-        text.setSpacing(3)
-        text.addWidget(title)
         word.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
-        details = row(word, meta, spacing=10)
-        details.setStretch(1, 1)
-        text.addLayout(details)
-        if status in {"running", "queued", "pausing"} or (status != "complete" and job["done"]):
+        active = status in WORKING or status == "queued"
+        detail = ElidedLabel(job["detail"] if active or status == "failed" else "", role="faint")
+        self.action = None
+        bottom = row(word, detail, spacing=8)
+        bottom.setStretch(1, 1)
+        if on_settle and (job["settled"] or status in SETTLEABLE):
+            settled = bool(job["settled"])
+            self.action = QToolButton(objectName="RowAction", autoRaise=True)
+            self.action.setIcon(fluent_icon("undo" if settled else "check", COLORS["muted"], size=14))
+            self.action.setToolTip("Move back to the queue" if settled else "Mark as settled")
+            self.action.setAccessibleName(self.action.toolTip())
+            self.action.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.action.setFixedSize(22, 18)
+            self.action.clicked.connect(lambda: on_settle(job["id"], not settled))
+            # Keep the slot's width when hidden, so the detail text does not jump on hover.
+            policy = self.action.sizePolicy()
+            policy.setRetainSizeWhenHidden(True)
+            self.action.setSizePolicy(policy)
+            self.action.hide()
+            bottom.addWidget(self.action)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        text.addLayout(top)
+        text.addWidget(title)
+        text.addLayout(bottom)
+        if active or (status != "complete" and job["done"]):
+            progress = QProgressBar(textVisible=False)
+            progress.setRange(0, max(1, job["total"]))
+            progress.setValue(min(job["done"], progress.maximum()))
+            progress.setProperty("tone", {"failed": "red", "paused": "muted", "pausing": "muted", "queued": "muted"}.get(status, ""))
             text.addSpacing(3)
             text.addWidget(progress)
+        indicator = QFrame(objectName="Indicator")
+        indicator.setFixedSize(3, 18)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 9, 12, 9)
+        layout.setContentsMargins(0, 8, 8, 8)
         layout.setSpacing(9)
-        layout.addWidget(indicator, alignment=Qt.AlignmentFlag.AlignVCenter)
-        if not selected:
-            layout.setContentsMargins(12, 9, 12, 9)
+        if selected:
+            layout.addWidget(indicator, alignment=Qt.AlignmentFlag.AlignVCenter)
+        else:
+            layout.setContentsMargins(12, 8, 8, 8)
             indicator.hide()
-            layout.removeWidget(indicator)
         layout.addLayout(text, 1)
+
+    def enterEvent(self, event):
+        if self.action:
+            self.action.show()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        if self.action:
+            self.action.hide()
+        super().leaveEvent(event)
+
+
+class SearchField(QFrame):
+    """Rail search laid out like NavButton, so its glyph and text share the icon and label columns."""
+
+    def __init__(self, placeholder):
+        super().__init__(objectName="RailSearch")
+        self.setFixedHeight(34)
+        self.setCursor(Qt.CursorShape.IBeamCursor)
+        glyph = QLabel()
+        glyph.setFixedSize(16, 16)
+        glyph.setPixmap(fluent_icon("search", COLORS["muted"]).pixmap(16, 16))
+        glyph.setStyleSheet("background: transparent;")
+        self.edit = QLineEdit(placeholderText=placeholder, accessibleName=placeholder, objectName="RailSearchEdit")
+        self.edit.setClearButtonEnabled(True)
+        self.edit.installEventFilter(self)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 0, 6, 0)
+        # QLineEdit insets its text 3 px, so a 9 px gap puts the text on the rail's x=48 label column.
+        layout.setSpacing(9)
+        layout.addWidget(glyph)
+        layout.addWidget(self.edit, 1)
+
+    def mousePressEvent(self, event):
+        self.edit.setFocus()
+        super().mousePressEvent(event)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            restyle(self, focus="true" if event.type() == QEvent.Type.FocusIn else "false")
+        elif event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self.edit.clear()
+            self.edit.clearFocus()
+            return True
+        return super().eventFilter(watched, event)
+
+
+class SectionHeader(QPushButton):
+    """A rail section title with a count and a chevron, like T3's Working and Settled rows."""
+
+    def __init__(self, text, action):
+        super().__init__()
+        self.setProperty("variant", "section")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(30)
+        self.caption = label(text, role="muted")
+        self.count = label(role="faint")
+        self.chevron = QLabel()
+        self.chevron.setFixedSize(14, 14)
+        for part in (self.caption, self.count, self.chevron):
+            part.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            part.setStyleSheet("background: transparent;")
+        layout = QHBoxLayout(self)
+        # Caption on the rail's x=20 edge: 8 px inset from the rail plus 12 px padding.
+        layout.setContentsMargins(12, 0, 12, 0)
+        layout.setSpacing(8)
+        layout.addWidget(self.caption, 1)
+        layout.addWidget(self.count)
+        layout.addWidget(self.chevron)
+        self.clicked.connect(action)
+
+    def set_state(self, count, open_):
+        self.count.setText(f"{count:,}")
+        self.chevron.setPixmap(fluent_icon("chevron_down" if open_ else "chevron_right", COLORS["faint"], size=12).pixmap(12, 12))
+        self.setAccessibleName(f"{self.caption.text()}, {count}")
 
 
 # ── Tabs ───────────────────────────────────────────────────────────────────────
@@ -833,6 +964,10 @@ class OutputsView(QWidget):
         if alignment := job["alignment"]:
             details.append(f"{alignment['matched']} close matches across {job['ocr_cues']} burned-in lines; "
                            f"{alignment['over_2_seconds']} start more than 2 seconds apart.")
+        if job.get("screen") and job["outputs"].get("translated"):
+            count = job.get("screen_cues", 0)
+            details.append(f"{count:,} on-screen texts, such as messages or letters, translated at the top of the screen."
+                           if count else "No on-screen text that matters to the story was found.")
         if job["flags"]:
             details.append(f"{len(job['flags'])} name mentions need a look. The job report lists their cue numbers.")
         elif job["names_count"]:
@@ -923,6 +1058,8 @@ class SettingsDialog(QDialog):
         self.provider.currentIndexChanged.connect(lambda: self.model.set_provider(self.provider.currentData()))
         self.mode = select(MODES)
         self.mode.setCurrentIndex(max(0, self.mode.findData(settings["mode"])))
+        self.parallel = QSpinBox(minimum=1, maximum=MAX_PARALLEL, value=settings["parallel"], accessibleName="Videos at once")
+        self.parallel.setFixedWidth(90)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 18)
@@ -933,10 +1070,15 @@ class SettingsDialog(QDialog):
         form.addRow("Translator", self.provider)
         form.addRow("Model", self.model)
         form.addRow("Translation", self.mode)
+        form.addRow("Videos at once", self.parallel)
         layout.addLayout(form)
         layout.addWidget(label(
             "With T3 Code, each AI check runs as a thread you can watch in T3 Code. "
             "CLI default uses Claude Sonnet 5.5 there.", role="faint", wrap=True))
+        layout.addWidget(label(
+            "Videos at once overlap their slow steps: one video's AI translation runs while the next one transcribes. "
+            "Whisper and reading burned-in text still take turns, because each already uses the whole GPU or CPU.",
+            role="faint", wrap=True))
 
         layout.addSpacing(8)
         layout.addWidget(rule())
@@ -1010,7 +1152,7 @@ class SettingsDialog(QDialog):
     def save(self):
         try:
             self.jobs.save_settings({"provider": self.provider.currentData(), "model": self.model.value(),
-                                     "mode": self.mode.currentData()})
+                                     "mode": self.mode.currentData(), "parallel": self.parallel.value()})
         except UI_ERRORS as exc:
             QMessageBox.warning(self, "Settings", redact(exc))
             return
@@ -1041,6 +1183,84 @@ class FileWell(QFrame):
     def dropEvent(self, event):
         restyle(self, drag="false")
         self.dropped.emit(event.mimeData().urls()[0].toLocalFile())
+
+
+class FilePicker(QWidget):
+    """Checklist of the media files in a chosen folder. Every file starts checked.
+
+    Unchecked files are remembered per folder, so toggling "Include subfolders" keeps the choices.
+    """
+
+    changed = Signal()
+    VISIBLE_ROWS = 7
+    ROW_HEIGHT = 28
+
+    def __init__(self):
+        super().__init__()
+        self.root = None
+        self.excluded = set()
+        self.boxes = []
+        self.count = label(role="faint")
+        self.all = button("Select all", lambda: self.set_all(True), "text")
+        self.none = button("Select none", lambda: self.set_all(False), "text")
+        bar = row(self.count, spacing=2)
+        bar.addStretch(1)
+        bar.addWidget(self.all)
+        bar.addWidget(self.none)
+        self.rows = QWidget(objectName="FileRows")
+        self.rows_layout = QVBoxLayout(self.rows)
+        self.rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.rows_layout.setSpacing(0)
+        self.area = scroll(self.rows)
+        self.area.setObjectName("FileRowsArea")
+        self.area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        layout.addLayout(bar)
+        layout.addWidget(self.area)
+
+    def show_files(self, root, files):
+        if root != self.root:
+            self.root, self.excluded = root, set()
+        for box in self.boxes:
+            # Detach now: deleteLater alone leaves the old rows in the layout until the event loop runs.
+            self.rows_layout.removeWidget(box)
+            box.setParent(None)
+            box.deleteLater()
+        self.boxes = []
+        for file in files:
+            box = QCheckBox(str(file.relative_to(root)))
+            box.setProperty("path", str(file))
+            box.setToolTip(str(file))
+            box.setFixedHeight(self.ROW_HEIGHT)
+            box.setChecked(str(file) not in self.excluded)
+            box.toggled.connect(lambda checked, path=str(file): self.toggle(path, checked))
+            self.rows_layout.addWidget(box)
+            self.boxes.append(box)
+        # Pin the content height so a long folder scrolls instead of squeezing the rows together.
+        self.rows.setFixedHeight(len(files) * self.ROW_HEIGHT)
+        self.area.setFixedHeight(min(len(files), self.VISIBLE_ROWS) * self.ROW_HEIGHT)
+        self.area.verticalScrollBar().setValue(0)
+        self.refresh()
+
+    def toggle(self, path, checked):
+        (self.excluded.discard if checked else self.excluded.add)(path)
+        self.refresh()
+
+    def set_all(self, checked):
+        for box in self.boxes:
+            box.setChecked(checked)
+
+    def selected(self):
+        return [Path(box.property("path")) for box in self.boxes if box.isChecked()]
+
+    def refresh(self):
+        chosen, total = len(self.selected()), len(self.boxes)
+        self.count.setText(f"{chosen} of {total} selected")
+        self.all.setEnabled(chosen < total)
+        self.none.setEnabled(chosen > 0)
+        self.changed.emit()
 
 
 class Workbench(QMainWindow):
@@ -1096,29 +1316,50 @@ class Workbench(QMainWindow):
         mark.setPixmap(QIcon(str(BRAND / "mark.svg")).pixmap(28, 28))
         wordmark = label("Subtitle Workbench")
         wordmark.setObjectName("Wordmark")
-        brand = row(mark, wordmark, spacing=10)
+        # The rail has two columns: icons on x=20..36 and labels at x=48 (nav inset 8 + button padding 12,
+        # icon 16 + gap 12). The mark's glyph spans 18% to 82% of its tile, so a 28 px tile at x=14 puts
+        # the visible glyph on the icon column, and a 6 px gap puts the wordmark on the label column.
+        brand = row(mark, wordmark, spacing=6)
         brand.addStretch(1)
-        brand.setContentsMargins(18, 4, 12, 12)
+        brand.setContentsMargins(14, 4, 12, 12)
         layout.addLayout(brand)
         self.new_button = NavButton("New job", self.compose, "add")
         self.new_button.setCheckable(True)
+        search_field = SearchField("Search jobs")
+        self.search = search_field.edit
+        self.search.textChanged.connect(lambda: self.refresh_queue(self.jobs.list(), force=True))
         nav = QVBoxLayout()
         nav.setContentsMargins(8, 0, 8, 0)
+        nav.setSpacing(2)
         nav.addWidget(self.new_button)
+        nav.addWidget(search_field)
         layout.addLayout(nav)
-        layout.addSpacing(10)
-        caption = label("Queue", role="section")
-        caption.setContentsMargins(20, 0, 12, 4)
-        layout.addWidget(caption)
-        self.queue = QListWidget(objectName="Queue", accessibleName="Job queue")
-        self.queue.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.queue.currentItemChanged.connect(self.select_job)
-        self.queue.itemClicked.connect(lambda item: self.select_job(item, None))
+        layout.addSpacing(8)
+        self.queue_caption = label("Queue", role="section")
+        self.queue_caption.setContentsMargins(20, 0, 12, 4)
+        layout.addWidget(self.queue_caption)
+        self.showing_settled = False
+        self.working_open = True
+        self.queue = self.job_list("Queue", "Job queue")
         layout.addWidget(self.queue, 1)
         self.queue_empty = label("Jobs you start appear here, newest first.", role="faint", wrap=True)
         self.queue_empty.setContentsMargins(20, 0, 16, 0)
         layout.addWidget(self.queue_empty)
         layout.addStretch(0)
+        sections = QVBoxLayout()
+        sections.setContentsMargins(8, 6, 8, 0)
+        sections.setSpacing(2)
+        self.working_header = SectionHeader("Working", self.toggle_working)
+        self.settled_header = SectionHeader("Settled", self.toggle_settled)
+        sections.addWidget(self.working_header)
+        layout.addLayout(sections)
+        self.working = self.job_list("Working", "Jobs in progress")
+        self.working.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        layout.addWidget(self.working)
+        settled_row = QVBoxLayout()
+        settled_row.setContentsMargins(8, 2, 8, 0)
+        settled_row.addWidget(self.settled_header)
+        layout.addLayout(settled_row)
         footer = QVBoxLayout()
         footer.setContentsMargins(8, 6, 8, 0)
         footer.setSpacing(2)
@@ -1195,6 +1436,12 @@ class Workbench(QMainWindow):
         well.addLayout(headline)
         self.file_list.setContentsMargins(50, 0, 0, 0)
         well.addWidget(self.file_list)
+        self.picker = FilePicker()
+        # Indent to the headline's text column (40 px glyph + 10 px gap).
+        self.picker.layout().setContentsMargins(50, 0, 0, 0)
+        self.picker.changed.connect(self.update_start_label)
+        self.picker.hide()
+        well.addWidget(self.picker)
         well.addSpacing(4)
         well.addLayout(row(self.media_path, button("Choose file…", self.browse, icon="file"),
                            button("Choose folder…", self.browse_folder, icon="folder")))
@@ -1234,7 +1481,7 @@ class Workbench(QMainWindow):
         grid.addWidget(mode_caption, 2, 0, 1, 3)
         grid.addWidget(self.mode, 3, 0, 1, 2)
         grid.setRowMinimumHeight(2, 26)
-        self.mode_hint = label("Offline drafts need the spoken language. With auto-detect, the AI translates every line.",
+        self.mode_hint = label("With auto-detect, the translator confirms the language after transcription, then offline drafts start.",
                                role="faint", wrap=True)
         grid.addWidget(self.mode_hint, 4, 0, 1, 3)
 
@@ -1257,11 +1504,16 @@ class Workbench(QMainWindow):
 
         self.gpu = QCheckBox("Use the GPU for Whisper", checked=True)
         self.ocr = QCheckBox("Read burned-in subtitles for context and a timing check")
+        self.screen = QCheckBox("Translate text shown on screen, such as letters, notes, and phone messages")
+        self.screen.setToolTip("Reads text in the picture every 2 seconds, about 6 minutes per hour of video. "
+                               "The translator keeps what matters to the story and it appears at the top of the screen.")
         self.beside = QCheckBox("Save the subtitles next to the video", checked=True)
         checks = QVBoxLayout()
         checks.setSpacing(8)
-        for control in (self.gpu, self.ocr, self.beside):
+        for control in (self.gpu, self.ocr, self.screen, self.beside):
             checks.addWidget(control)
+        # On-screen text is translated, so it needs a target language.
+        self.target.choice.currentIndexChanged.connect(lambda: self.screen.setEnabled(self.target.choice.currentData() != ""))
         column.addSpacing(4)
         column.addLayout(checks)
 
@@ -1382,20 +1634,25 @@ class Workbench(QMainWindow):
         path = Path(text.strip().strip('"')) if text.strip() else None
         folder = bool(path and path.is_dir())
         self.recursive.setVisible(folder)
-        self.file_list.setVisible(folder)
+        files = media_in(path, self.recursive.isChecked()) if folder else []
+        self.file_list.setVisible(folder and not files)
+        self.picker.setVisible(bool(files))
         if not path:
             self.file_name.setText("Drop a video or audio file here, or a folder of them")
         elif folder:
-            files = media_in(path, self.recursive.isChecked())
             self.file_name.setText(f"{path.name or path}: {len(files)} video and audio files")
-            names = ", ".join(file.name for file in files[:4])
-            self.file_list.setText(f"{names}, and {len(files) - 4} more" if len(files) > 4 else names or
-                                   "No video or audio files here. Try including subfolders.")
-            self.start_button.setText(f"Start {len(files)} jobs" if len(files) > 1 else "Start job")
-            return
+            self.file_list.setText("No video or audio files here. Try including subfolders.")
         else:
             self.file_name.setText(path.name)
-        self.start_button.setText("Start job")
+        if folder:
+            self.picker.show_files(path, files)
+        self.update_start_label()
+
+    def update_start_label(self):
+        folder = self.recursive.isVisibleTo(self.file_well)
+        count = len(self.picker.selected()) if folder else 1
+        self.start_button.setText(f"Start {count} jobs" if count > 1 else "Start job")
+        self.start_button.setEnabled(count > 0)
 
     def browse_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Choose a folder of videos")
@@ -1448,12 +1705,15 @@ class Workbench(QMainWindow):
                 "provider": self.provider.currentData() if target else "",
                 "fallback": self.options["fallback"] if target else "", "gpu": self.gpu.isChecked(),
                 "ocr": self.ocr.isChecked(), "beside": self.beside.isChecked(), "mode": self.mode.currentData(),
+                "screen": self.screen.isChecked() and bool(target),
             }
             location = Path(data["video"].strip().strip('"')) if data["video"].strip() else None
             if location and location.is_dir():
-                files = media_in(location, self.recursive.isChecked())
-                if not files:
+                files = self.picker.selected()
+                if not self.picker.boxes:
                     raise ValueError("That folder has no video or audio files.")
+                if not files:
+                    raise ValueError("Choose at least one file from that folder.")
                 existing = {(job["video"], job["target"]) for job in self.jobs.list_full() if job["status"] != "failed"}
                 queued, skipped = None, 0
                 for file in files:
@@ -1481,6 +1741,7 @@ class Workbench(QMainWindow):
         if item is not None:
             self.job_id = item.data(Qt.ItemDataRole.UserRole)
             self.composing = False
+            self.queue_rows = None  # redraw both lists so only the chosen row is marked
             self.refresh()
 
     def selected_job(self):
@@ -1569,31 +1830,114 @@ class Workbench(QMainWindow):
             except UI_ERRORS as exc:
                 self.show_error(exc)
 
-    def refresh_queue(self, jobs):
-        self.queue_empty.setVisible(not jobs)
-        rows = [(job["id"], job["title"], job["status"], job["done"], job["total"], relative_time(job["created"])) for job in jobs]
-        selected = None if self.composing else self.job_id
-        item = self.queue.currentItem()
-        current = item.data(Qt.ItemDataRole.UserRole) if item else None
-        if rows == self.queue_rows and current == selected:
+    # Queue rail ------------------------------------------------------------------
+
+    def job_list(self, name, accessible):
+        widget = QListWidget(objectName=name, accessibleName=accessible)
+        widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        widget.currentItemChanged.connect(self.select_job)
+        widget.itemClicked.connect(lambda item: self.select_job(item, None))
+        widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        widget.customContextMenuRequested.connect(lambda point: self.job_menu(widget, point))
+        return widget
+
+    def job_menu(self, widget, point):
+        item = widget.itemAt(point)
+        if item is None:
             return
-        self.queue_rows = rows
-        self.queue.blockSignals(True)
+        job_id = item.data(Qt.ItemDataRole.UserRole)
+        with self.jobs.lock:
+            job = self.jobs.get(job_id)
+            settled, status = bool(job["settled"]), job["status"]
+        menu = QMenu(self)
+        if settled:
+            menu.addAction(fluent_icon("undo", COLORS["muted"]), "Move back to the queue", lambda: self.settle_job(job_id, False))
+        else:
+            mark = menu.addAction(fluent_icon("check", COLORS["muted"]), "Mark as settled", lambda: self.settle_job(job_id, True))
+            mark.setEnabled(status in SETTLEABLE)
+            if status not in SETTLEABLE:
+                mark.setText("Mark as settled (pause it first)")
+        menu.addSeparator()
+        menu.addAction(fluent_icon("folder", COLORS["muted"]), "Show video in folder", lambda: self.reveal(job_id))
+        menu.exec(widget.viewport().mapToGlobal(point))
+
+    def reveal(self, job_id):
+        with self.jobs.lock:
+            video = self.jobs.get(job_id)["video"]
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", "/select,", str(Path(video))])  # noqa: S603, S607 - fixed program, local path
+
+    def settle_job(self, job_id, settled):
         try:
-            self.queue.clear()
+            self.jobs.settle(job_id, settled)
+        except UI_ERRORS as exc:
+            self.show_error(exc)
+            return
+        self.statusBar().showMessage("Moved to Settled." if settled else "Moved back to the queue.", 4000)
+        # Redraw after this click returns: the row whose button was clicked is rebuilt by the refresh.
+        QTimer.singleShot(0, lambda: self.refresh_queue(self.jobs.list(), force=True))
+
+    def toggle_working(self):
+        self.working_open = not self.working_open
+        self.refresh_queue(self.jobs.list(), force=True)
+
+    def toggle_settled(self):
+        self.showing_settled = not self.showing_settled
+        self.refresh_queue(self.jobs.list(), force=True)
+
+    def refresh_queue(self, jobs, force=False):
+        needle = self.search.text().strip().casefold()
+        if needle:
+            jobs = [job for job in jobs if needle in job["title"].casefold() or needle in Path(job["video"]).parent.name.casefold()]
+        working = [job for job in jobs if job["status"] in WORKING]
+        settled = sorted((job for job in jobs if job["settled"]), key=lambda job: -job["settled"])
+        waiting = [job for job in jobs if not job["settled"] and job["status"] not in WORKING]
+        main = settled if self.showing_settled else waiting
+        selected = None if self.composing else self.job_id
+        state = (
+            needle, self.showing_settled, self.working_open, selected,
+            [(job["id"], job["status"], job["done"], job["total"], job["detail"], job["settled"],
+              relative_time(job["settled"] or job["updated"] or job["created"])) for job in jobs],
+        )
+        if state == self.queue_rows and not force:
+            return
+        self.queue_rows = state
+        self.queue_caption.setText("Settled" if self.showing_settled else "Queue")
+        if needle and not main:
+            self.queue_empty.setText("No jobs match your search.")
+        elif self.showing_settled:
+            self.queue_empty.setText("Jobs you mark as settled are kept here.")
+        else:
+            self.queue_empty.setText("Jobs you start appear here, newest first.")
+        self.queue_empty.setVisible(not main)
+        self.fill(self.queue, main, selected)
+        self.working_header.setVisible(bool(working))
+        self.working_header.set_state(len(working), self.working_open)
+        self.working.setVisible(bool(working) and self.working_open)
+        self.fill(self.working, working, selected)
+        self.working.setFixedHeight(sum(self.working.sizeHintForRow(index) for index in range(self.working.count())) + 4)
+        total_settled = sum(1 for job in jobs if job["settled"])
+        self.settled_header.setVisible(bool(total_settled) or self.showing_settled)
+        self.settled_header.caption.setText("Back to the queue" if self.showing_settled else "Settled")
+        self.settled_header.set_state(len(waiting) if self.showing_settled else total_settled, self.showing_settled)
+
+    def fill(self, widget, jobs, selected):
+        widget.blockSignals(True)
+        try:
+            widget.clear()
             for job in jobs:
                 item = QListWidgetItem()
                 item.setToolTip(job["title"])
                 item.setData(Qt.ItemDataRole.UserRole, job["id"])
                 item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{job['title']}, {STATUSES.get(job['status'], job['status'])}")
-                widget = QueueRow(job, job["id"] == selected)
-                item.setSizeHint(widget.sizeHint())
-                self.queue.addItem(item)
-                self.queue.setItemWidget(item, widget)
+                row_widget = QueueRow(job, job["id"] == selected, self.settle_job)
+                item.setSizeHint(row_widget.sizeHint())
+                widget.addItem(item)
+                widget.setItemWidget(item, row_widget)
                 if job["id"] == selected:
-                    self.queue.setCurrentItem(item)
+                    widget.setCurrentItem(item)
         finally:
-            self.queue.blockSignals(False)
+            widget.blockSignals(False)
 
     def show_job(self, job):
         status = job["status"]
@@ -1602,7 +1946,7 @@ class Workbench(QMainWindow):
         elapsed = job["active_seconds"] + (time.time() - job["started"] if job["started"] else 0)
         target = language_name(job["target"]) if job["target"] else "no translation"
         values = {
-            "status": STATUSES.get(status, status), "languages": f"{language_name(job['source'])} → {target}",
+            "status": STATUSES.get(status, status), "languages": f"{spoken_name(job)} → {target}",
             "length": duration(job["duration"]) if job["duration"] else "—", "active": duration(elapsed),
             "translator": PROVIDERS.get(job.get("provider"), "—") if job["target"] else "—",
         }
@@ -1616,6 +1960,8 @@ class Workbench(QMainWindow):
             steps.append(("ocr", "Read burned-in text"))
         if job["target"]:
             steps.append(("translate", "Translate"))
+        if job.get("screen"):
+            steps.append(("screen", "On-screen text"))
         steps.append(("export", "Export"))
         self.timeline.set_state(steps, job["stage"], status, job["done"], max(1, job["total"]))
         total = max(1, job["total"])

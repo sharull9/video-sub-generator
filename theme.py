@@ -48,6 +48,7 @@ ICONS = {
     "add": "", "settings": "", "file": "", "folder": "", "video": "",
     "previous": "", "next": "", "pause": "", "play": "", "save": "",
     "download": "",
+    "search": "\ue721", "check": "\ue73e", "undo": "\ue7a7", "chevron_down": "\ue70d", "chevron_right": "\ue76c",
 }
 
 
@@ -77,7 +78,9 @@ def fluent_icon(name, color=None, size=16, gap=0):
     font.setPixelSize(round(size * ratio * 0.8))
     painter.setFont(font)
     painter.setPen(QColor(color or COLORS["text"]))
-    painter.drawText(QRect(0, 0, size * ratio, size * ratio), Qt.AlignmentFlag.AlignCenter, ICONS[name])
+    # Qt centres an icon in its button but sets text so its capitals sit about 1 px below centre.
+    # Drawing the glyph 1 px lower lines the icon up with the capitals beside it.
+    painter.drawText(QRect(0, ratio, size * ratio, size * ratio), Qt.AlignmentFlag.AlignCenter, ICONS[name])
     painter.end()
     pixmap.setDevicePixelRatio(ratio)
     return QIcon(pixmap)
@@ -111,6 +114,28 @@ QListWidget#Queue {{ background: transparent; border: none; outline: none; }}
 QListWidget#Queue::item {{ border-radius: 6px; margin: 1px 8px; }}
 QListWidget#Queue::item:hover {{ background: {c['pressed']}; }}
 QListWidget#Queue::item:selected {{ background: {c['select']}; }}
+QListWidget#Working {{ background: transparent; border: none; outline: none; }}
+QListWidget#Working::item {{ background: {c['raised']}; border-radius: 8px; margin: 2px 8px; }}
+QListWidget#Working::item:hover {{ background: {c['hover']}; }}
+QListWidget#Working::item:selected {{ background: {c['hover']}; }}
+#RailSearch {{ background: transparent; border: 1px solid transparent; border-radius: 6px; }}
+#RailSearch:hover {{ background: {c['pressed']}; }}
+#RailSearch[focus="true"] {{ background: {c['pressed']}; border-color: {c['line_strong']}; }}
+QLineEdit#RailSearchEdit, QLineEdit#RailSearchEdit:hover, QLineEdit#RailSearchEdit:focus {{
+    background: transparent; border: none; padding: 0;
+}}
+QPushButton[variant="section"] {{ background: transparent; border: none; border-radius: 6px; padding: 0; text-align: left; }}
+QPushButton[variant="section"]:hover {{ background: {c['pressed']}; }}
+QLabel#Chip {{
+    background: {c['raised']}; color: {c['muted']}; border-radius: 4px; padding: 0 5px;
+    font-family: "{f['small']}"; font-size: 8pt;
+}}
+QToolButton#RowAction {{ background: transparent; border: none; border-radius: 5px; padding: 3px; }}
+QToolButton#RowAction:hover {{ background: {c['hover']}; }}
+QMenu {{ background: {c['raised']}; border: 1px solid {c['line_strong']}; border-radius: 8px; padding: 4px; }}
+QMenu::item {{ padding: 6px 14px; border-radius: 5px; }}
+QMenu::item:selected {{ background: {c['hover']}; }}
+#FileRowsArea, #FileRowsArea > QWidget, #FileRows {{ background: transparent; border: none; }}
 QLabel#QueueTitle {{ font-family: "{f['text']}"; }}
 #Indicator {{ background: {c['yellow']}; border-radius: 1px; }}
 

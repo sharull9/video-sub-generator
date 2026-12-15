@@ -28,6 +28,7 @@ TOKEN_ALIGN_TOLERANCE_MS = 350
 _PROGRESS_RE = re.compile(r"progress\s*=\s*(\d{1,3})%")
 _DETECTED_LANG_RE = re.compile(r"auto-detected\s+language:\s*([a-zA-Z_-]+)")
 _OCR_PROGRESS_RE = re.compile(r"OCR_PROGRESS\s+(\d+)\s+(\d+)")
+_SCREEN_PROGRESS_RE = re.compile(r"SCREEN_PROGRESS\s+(\d+)\s+(\d+)")
 _HMS_RE = re.compile(r"^\s*(\d+):(\d{1,2}):(\d{1,2}(?:\.\d+)?)\s*$")
 _BLANK_MARKERS = {"[BLANK_AUDIO]", "(BLANK_AUDIO)", "[SILENCE]", "(SILENCE)"}
 
@@ -790,4 +791,59 @@ def scan_burned(
     items = _normalize_ocr_items(raw_data, total_ms)
     _write_json_atomic(meta_json, {"signature": meta_signature, "count": len(items)})
     _emit_progress(progress, total_ms, total_ms, f"Scanned burned subtitles ({len(items)} cues)")
+    return items
+
+
+def scan_screen(
+    video: str | os.PathLike[str],
+    workdir: str | os.PathLike[str],
+    duration: float,
+    language: str,
+    run: Callable[..., str] | None = None,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Read text shown in the picture (letters, notes, phone screens, signs) via the OCR worker process."""
+    dur = float(duration)
+    if not math.isfinite(dur) or dur <= 0:
+        raise ValueError("duration must be a positive number.")
+    video_str = os.fspath(Path(video))
+    work = Path(workdir)
+    work.mkdir(parents=True, exist_ok=True)
+    total_ms = max(1, int(round(dur * 1000)))
+    out_json = work / "screen_ocr.json"
+    meta_json = work / "screen_ocr.meta.json"
+    signature = {"video": os.path.abspath(video_str), "duration_ms": total_ms, "language": language, "version": 1}
+    if out_json.is_file() and meta_json.is_file():
+        try:
+            if json.loads(meta_json.read_text(encoding="utf-8-sig")).get("signature") == signature:
+                cached = _normalize_ocr_items(json.loads(out_json.read_text(encoding="utf-8-sig")), total_ms)
+                _emit_progress(progress, total_ms, total_ms, f"Loaded on-screen text ({len(cached)} items)")
+                return cached
+        except (OSError, json.JSONDecodeError, RuntimeError, AttributeError):
+            pass
+
+    if getattr(sys, "frozen", False):
+        worker = [os.fspath(Path(sys.executable).with_name("SubtitleWorkbenchWorker.exe")), "--ocr-worker"]
+    else:
+        worker = [_find_ocr_python(), os.fspath(Path(__file__).resolve().with_name("scan_text.py"))]
+    args = [*worker, video_str, os.fspath(out_json), "--screen", "--language", language, "--ffmpeg", _find_tool("ffmpeg")]
+    last_done = 0
+    _emit_progress(progress, 0, total_ms, "Reading on-screen text")
+
+    def handle_line(line: str) -> None:
+        nonlocal last_done
+        match = _SCREEN_PROGRESS_RE.search(line)
+        if match:
+            frames, found = int(match.group(1)), int(match.group(2))
+            done_ms = min(total_ms, max(last_done, frames * 2000))  # the worker samples a frame every 2 s
+            last_done = done_ms
+            _emit_progress(progress, done_ms, total_ms,
+                           f"Reading on-screen text ({done_ms / 1000:.0f}s / {dur:.0f}s, {found} with text)")
+
+    _invoke_run(run, args, timeout=max(900, int(dur * 2) + 120), on_line=handle_line)
+    if not out_json.is_file():
+        raise RuntimeError("The on-screen text scan finished without producing output.")
+    items = _normalize_ocr_items(json.loads(out_json.read_text(encoding="utf-8-sig")), total_ms)
+    _write_json_atomic(meta_json, {"signature": signature, "count": len(items)})
+    _emit_progress(progress, total_ms, total_ms, f"Read on-screen text ({len(items)} items)")
     return items
