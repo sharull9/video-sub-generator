@@ -6,35 +6,76 @@ import inspect
 import json
 import math
 import os
+import shutil
 import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
-SUPPORTED_PROVIDERS = ("codex", "claude", "opencode", "custom")
+SUPPORTED_PROVIDERS = ("codex", "claude", "opencode", "t3code", "custom")
+
+# T3 Code runs the request as an agent thread. Models are "<provider instance>/<model>" as T3 Code lists them.
+T3_MODELS = (
+    "claudeAgent/claude-sonnet-5-5", "claudeAgent/claude-haiku-5-5", "claudeAgent/claude-opus-5-5", "codex/gpt-6-luna",
+)
+T3_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["cues"],
+    "properties": {"cues": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False, "required": ["id", "text"],
+        "properties": {"id": {"type": "integer"}, "text": {"type": "string"}},
+    }}},
+}
+_t3_projects: set[str] = set()
 
 
-def available_models(provider: str) -> tuple[str, ...]:
-    """Return model IDs advertised by the installed translation CLI."""
+def t3_cli() -> str | None:
+    """The T3 Code command-line launcher, when T3 Code is installed."""
+    candidates = [os.environ.get("T3CODE_CLI_PATH"), shutil.which("t3")]
+    home = os.environ.get("T3CODE_HOME") or os.path.join(os.path.expanduser("~"), ".t3")
+    candidates.append(os.path.join(home, "bin", "t3.cmd" if os.name == "nt" else "t3"))
+    return next((path for path in candidates if path and os.path.isfile(path)), None)
+
+
+def executable(name: str) -> str:
+    """Full path for a CLI. On Windows, npm and fnm install CLIs as .cmd shims that a bare name cannot launch."""
+    return shutil.which(name) or name
+
+
+CLAUDE_MODELS = (("sonnet", "Claude Sonnet (latest)"), ("haiku", "Claude Haiku (latest)"), ("opus", "Claude Opus (latest)"))
+T3_LABELS = {
+    "claudeAgent/claude-sonnet-5-5": "Claude Sonnet 5.5", "claudeAgent/claude-haiku-5-5": "Claude Haiku 5.5",
+    "claudeAgent/claude-opus-5-5": "Claude Opus 5.5", "codex/gpt-6-luna": "GPT-6-Luna (Codex)",
+}
+
+
+def available_models(provider: str) -> tuple[tuple[str, str], ...]:
+    """Return ``(model ID, label)`` pairs advertised by the installed translation CLI."""
     if provider == "claude":
-        return ("sonnet", "haiku", "opus")
+        return CLAUDE_MODELS
+    if provider == "t3code":
+        return tuple((model, T3_LABELS.get(model, model)) for model in T3_MODELS)
     commands = {"codex": ["codex", "debug", "models"], "opencode": ["opencode", "models"]}
     if provider not in commands:
         return ()
+    args = [executable(commands[provider][0]), *commands[provider][1:]]
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     try:
-        result = subprocess.run(commands[provider], capture_output=True, check=True, encoding="utf-8", timeout=8, **options)
+        result = subprocess.run(args, capture_output=True, check=True, encoding="utf-8", errors="replace", timeout=20, **options)
         if provider == "opencode":
-            return tuple(line for line in map(str.strip, result.stdout.splitlines()) if "/" in line and not any(char.isspace() for char in line))
+            return tuple(
+                (line, line) for line in map(str.strip, result.stdout.splitlines())
+                if "/" in line and not any(char.isspace() for char in line)
+            )
         payload = json.loads(result.stdout)
         models = payload.get("models", []) if isinstance(payload, dict) else []
         if not isinstance(models, list):
             return ()
         return tuple(
-            model["slug"] for model in models
+            (model["slug"], str(model.get("display_name") or model["slug"])) for model in models
             if isinstance(model, dict) and model.get("visibility") == "list" and isinstance(model.get("slug"), str)
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         return ()
+
 
 _STANDARD_USAGE_KEYS = (
     ("input_tokens", "input_tokens"),
@@ -228,10 +269,13 @@ def _build_command(
 
     if provider == "codex":
         cmd = [
-            "codex",
+            executable("codex"),
             "exec",
             "--sandbox",
             "read-only",
+            # exec is non-interactive: a saved "ask a human" policy makes it reject every request and exit 1.
+            "--config",
+            'approval_policy="never"',
             "--ephemeral",
             "--skip-git-repo-check",
             "--json",
@@ -245,7 +289,7 @@ def _build_command(
 
     if provider == "claude":
         cmd = [
-            "claude",
+            executable("claude"),
             "-p",
             "--output-format",
             "json",
@@ -264,7 +308,7 @@ def _build_command(
 
     if provider == "opencode":
         cmd = [
-            "opencode",
+            executable("opencode"),
             "run",
             "--standalone",
             "--format",
@@ -601,6 +645,7 @@ def translate(
     workdir: str | os.PathLike[str] | None = None,
     *,
     timeout: float | None = None,
+    project: str | os.PathLike[str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Run a translation prompt through a CLI provider and return ``(text, usage_dict)``."""
     if not isinstance(provider, str) or not provider.strip():
@@ -609,6 +654,8 @@ def translate(
         raise TypeError("prompt must be a string")
 
     provider_id = provider.strip().lower()
+    if provider_id == "t3code":
+        return _translate_t3(prompt, model, run or _default_run, workdir, project, timeout)
     args = _build_command(provider_id, model, custom_command)
     cwd = os.fspath(workdir) if workdir is not None else None
     runner = run if run is not None else _default_run
@@ -635,3 +682,52 @@ def translate(
     if not text:
         raise ProviderError("Custom provider returned empty output")
     return text, {}
+
+
+def _translate_t3(prompt, model, run, workdir, project, timeout):
+    """Delegate a batch to a T3 Code agent thread: one thread per job, one turn per batch."""
+    cli = t3_cli()
+    if cli is None:
+        raise ProviderError("T3 Code is not installed. Open T3 Code once so it writes its t3 command.")
+    if workdir is None:
+        raise ProviderError("T3 Code needs a job folder to work in")
+    folder = os.fspath(workdir)
+    schema = os.path.join(folder, "t3-schema.json")
+    with open(schema, "w", encoding="utf-8") as handle:
+        json.dump(T3_SCHEMA, handle)
+    thread_file = os.path.join(folder, "t3-thread.txt")
+    thread = open(thread_file, encoding="utf-8").read().strip() if os.path.isfile(thread_file) else ""
+    tail = ["-", "--output-schema", schema, "--wait", "--json"]
+    if thread:
+        args = [cli, "thread", "send", thread, *tail]
+    else:
+        root = os.fspath(project or folder)
+        if root not in _t3_projects:
+            # Adding an existing project fails harmlessly; either way the folder is a project afterwards.
+            try:
+                _call_runner(run, [cli, "project", "add", root, "--title", "Subtitle Workbench"], cwd=folder, stdin="", timeout=60)
+            except ProviderError:
+                pass
+            _t3_projects.add(root)
+        instance, _, model_id = (model or T3_MODELS[0]).partition("/")
+        if not model_id:
+            raise ProviderError("For T3 Code, enter the model as instance/model, for example claudeAgent/claude-sonnet-5-5")
+        args = [cli, "thread", "start", folder, *tail[:1], "--title", "Subtitle check", "--provider", instance, "--model", model_id, *tail[1:]]
+    instructions = (
+        "You are translating subtitles for Subtitle Workbench. Do not edit files or run commands. "
+        "Submit the result through the output schema as {\"cues\": [...]}, with the same IDs.\n\n"
+    )
+    stdout = _call_runner(run, args, cwd=folder, stdin=instructions + prompt, timeout=timeout or 900)
+    try:
+        result = json.loads(stdout[stdout.index("{"):])
+    except ValueError as exc:
+        raise ProviderError(f"T3 Code returned unreadable output: {stdout.strip()[:300]}") from exc
+    if result.get("threadId") and not thread:
+        with open(thread_file, "w", encoding="utf-8") as handle:
+            handle.write(str(result["threadId"]))
+    if result.get("status") != "completed":
+        raise ProviderError(f"T3 Code thread {result.get('status')}: {result.get('error') or result.get('reply') or 'no reply'}")
+    output = result.get("output")
+    if not isinstance(output, dict) or not isinstance(output.get("cues"), list):
+        raise ProviderError("T3 Code finished without returning the cues")
+    return json.dumps(output["cues"], ensure_ascii=False), {}

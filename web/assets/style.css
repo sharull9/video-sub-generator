@@ -29,13 +29,7 @@ button:disabled { cursor: default; opacity: .56; }
 .masthead-inner { min-height: 76px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .brand { display: flex; align-items: center; gap: 12px; }
 .brand h1 { font-size: clamp(1.15rem, 2.5vw, 1.55rem); letter-spacing: -.035em; line-height: 1.2; }
-.brand-mark {
-  display: grid; grid-template-columns: repeat(2, 7px); grid-auto-rows: 3px;
-  align-content: center; justify-content: center; gap: 3px;
-  width: 34px; height: 34px; flex: none; border-radius: 10px; background: var(--accent);
-}
-.brand-mark i { border-radius: 2px; background: #edfff8; }
-.brand-mark i:nth-child(3) { grid-column: span 2; }
+.brand-mark { display: block; width: 36px; height: 36px; flex: none; }
 .system {
   display: flex; align-items: center; gap: 8px; max-width: 380px;
   font-size: .8rem; color: var(--muted); text-align: right;

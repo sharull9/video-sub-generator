@@ -16,6 +16,7 @@ from pathlib import Path
 
 import media
 import providers
+from local_mt import LocalTranslator, Unavailable
 from workflow import (
     CHUNK_SIZE,
     Paused,
@@ -27,6 +28,8 @@ from workflow import (
     normalize_cues,
     read_json,
     redact,
+    review_flags,
+    review_prompt,
     run_command,
     save_json,
     srt_text,
@@ -37,7 +40,11 @@ from workflow import (
 
 APP_DIR = Path(__file__).resolve().parent
 WORKSPACE = APP_DIR.parent
-PROVIDERS = ("claude", "codex", "opencode", "custom")
+PROVIDERS = ("claude", "codex", "opencode", "t3code", "custom")
+MODES = ("review", "all")
+REVIEW_SIZE = 40
+FINISHED = {"complete", "failed", "paused"}
+SETTINGS_DEFAULTS = {"provider": "", "model": "", "mode": "review"}
 JOB_ID = re.compile(r"[0-9a-f]{12}")
 LANG = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})?")
 
@@ -96,6 +103,7 @@ class Jobs:
         self.jobs = {}
         self.active = {}
         self.stopping = threading.Event()
+        self.local = LocalTranslator(self.root)
         for path in self.directory.glob("*/job.json"):
             if not JOB_ID.fullmatch(path.parent.name):
                 continue
@@ -114,7 +122,10 @@ class Jobs:
             "whisper_ready": bool(shutil.which(config["whisper"]) or Path(config["whisper"]).is_file()),
             "model_ready": Path(config["whisper_model"]).is_file(),
             "ffmpeg_ready": bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
-            "providers": {**{provider: bool(shutil.which(provider)) for provider in PROVIDERS[:-1]}, "custom": bool(config["custom_command"])},
+            "providers": {
+                **{provider: bool(shutil.which(provider)) for provider in ("claude", "codex", "opencode")},
+                "t3code": bool(providers.t3_cli()), "custom": bool(config["custom_command"]),
+            },
             "data": str(self.root),
         }
 
@@ -145,7 +156,11 @@ class Jobs:
         target = str(data.get("target") or "").lower()
         if (source != "auto" and not LANG.fullmatch(source)) or (target and not LANG.fullmatch(target)):
             raise ValueError("Use a language code such as tr, en, or pt-br.")
+        self.require_tools()
         options = choices(data, {})
+        mode = str(data.get("mode") or self.settings()["mode"])
+        if mode not in MODES:
+            raise ValueError("Choose how translation uses AI.")
         if target and not options["provider"]:
             raise ValueError("Choose a translation CLI or set target to Transcription only.")
         config = discover_config(self.root)
@@ -160,6 +175,7 @@ class Jobs:
             "gpu": bool(data.get("gpu", True)), "ocr": bool(data.get("ocr")), "beside": bool(data.get("beside")),
             "translation_notes": str(data.get("translation_notes", "")).strip()[:4000],
             "names": names, "glossary_path": str(names_path) if names_path.is_file() else None, **options,
+            "mode": mode, "reviewed": None,
             "status": "queued", "stage": "queued", "done": 0, "total": 1, "detail": "Waiting for the worker",
             "created": time.time(), "updated": time.time(), "started": None, "active_seconds": 0,
             "duration": 0, "cues": 0, "ocr_cues": 0, "attempts": [], "flags": [], "log": [],
@@ -172,6 +188,78 @@ class Jobs:
             self.pending.put(job["id"])
             return self.view(job)
 
+    # Settings and the work record ------------------------------------------------
+
+    def settings(self):
+        path = self.root / "settings.json"
+        values = read_json(path) if path.is_file() else {}
+        return {**SETTINGS_DEFAULTS, **{key: values[key] for key in SETTINGS_DEFAULTS if key in values}}
+
+    def save_settings(self, values):
+        current = self.settings()
+        provider = str(values.get("provider", current["provider"]) or "")
+        if provider and provider not in PROVIDERS:
+            raise ValueError(f"Unknown translation CLI: {provider}")
+        model = str(values.get("model", current["model"]) or "").strip()
+        if model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+@#-]{0,127}", model):
+            raise ValueError("Enter a model ID such as provider/model.")
+        mode = values.get("mode", current["mode"])
+        if mode not in MODES:
+            raise ValueError("Choose how translation uses AI.")
+        updated = {"provider": provider, "model": model, "mode": mode}
+        save_json(self.root / "settings.json", updated)
+        return updated
+
+    @staticmethod
+    def _record(job):
+        """What the work record keeps about a job once its files are cleared."""
+        return {
+            "id": job["id"], "title": job["title"], "video": job["video"], "status": job["status"],
+            "created": job["created"], "updated": job["updated"], "source": job["source"], "target": job["target"],
+            "duration": job["duration"], "cues": job["cues"], "active_seconds": job["active_seconds"],
+            "translated": bool(job["target"]) and job["status"] == "complete",
+            "reviewed": job.get("reviewed"), "mode": job.get("mode", "all"), "attempts": job["attempts"],
+        }
+
+    def _archive(self):
+        path = self.root / "records.json"
+        return read_json(path) if path.is_file() else {"reset": 0, "jobs": []}
+
+    def work_record(self):
+        archive = self._archive()
+        with self.lock:
+            live = [self._record(job) for job in self.jobs.values() if job["created"] >= archive["reset"]]
+        rows = [*archive["jobs"], *live]
+        attempts = [attempt for row in rows for attempt in row["attempts"]]
+        complete = [row for row in rows if row["status"] == "complete"]
+        return {
+            "jobs": len(rows), "complete": len(complete), "cleared": len(archive["jobs"]),
+            "media_seconds": sum(row["duration"] for row in complete),
+            "cues": sum(row["cues"] for row in complete),
+            "translated_cues": sum(row["cues"] for row in complete if row["translated"]),
+            "ai_reviewed": sum(row["reviewed"]["flagged"] for row in complete if row.get("reviewed")),
+            "ai_skipped": sum(row["reviewed"]["total"] - row["reviewed"]["flagged"] for row in complete if row.get("reviewed")),
+            "active_seconds": sum(row["active_seconds"] for row in rows),
+            "requests": len(attempts), "usage": usage_summary(attempts),
+            "since": archive["reset"] or min((row["created"] for row in rows), default=None),
+        }
+
+    def clear_finished(self):
+        """Remove finished, failed, and paused jobs and their files. Their totals stay in the work record."""
+        archive = self._archive()
+        with self.lock:
+            done = [job for job in self.jobs.values() if job["status"] in FINISHED and job["id"] not in self.active]
+            archive["jobs"].extend(self._record(job) for job in done if job["created"] >= archive["reset"])
+            save_json(self.root / "records.json", archive)
+            for job in done:
+                del self.jobs[job["id"]]
+        for job in done:
+            shutil.rmtree(self.path(job), ignore_errors=True)
+        return len(done)
+
+    def reset_record(self):
+        save_json(self.root / "records.json", {"reset": time.time(), "jobs": []})
+
     def view(self, job):
         cleaned = {key: value for key, value in job.items() if key not in {"signature", "names", "attempts"}}
         cleaned["usage"] = usage_summary(job["attempts"])
@@ -183,6 +271,10 @@ class Jobs:
         with self.lock:
             keys = ("id", "title", "status", "stage", "done", "total", "detail", "created", "source", "target")
             return [{key: job[key] for key in keys} for job in sorted(self.jobs.values(), key=lambda row: -row["created"])]
+
+    def list_full(self):
+        with self.lock:
+            return [{key: job[key] for key in ("id", "video", "target", "status")} for job in self.jobs.values()]
 
     def get(self, job_id):
         if not JOB_ID.fullmatch(job_id) or job_id not in self.jobs:
@@ -199,7 +291,19 @@ class Jobs:
                 self.active[job_id].set()
             return self.view(job)
 
+    def require_tools(self):
+        """Stop a job before it starts when transcription cannot run, with what to fix."""
+        system = self.system()
+        missing = [text for key, text in (
+            ("model_ready", "the Whisper model (use Download model at the top of the window)"),
+            ("whisper_ready", "whisper-cli"),
+            ("ffmpeg_ready", "FFmpeg and ffprobe"),
+        ) if not system[key]]
+        if missing:
+            raise ValueError("Transcription needs " + " and ".join(missing) + ".")
+
     def resume(self, job_id, data):
+        self.require_tools()
         with self.lock:
             job = self.get(job_id)
             if job["status"] not in {"paused", "failed"}:
@@ -407,7 +511,15 @@ class Jobs:
             self._update(job, ocr_cues=len(ocr))
         translated = {}
         if job["target"]:
-            translated = self._translate(job, run, cues, ocr, cancel, config)
+            if job.get("mode", "all") == "review":
+                try:
+                    translated = self._translate_review(job, run, cues, ocr, cancel, config)
+                except Unavailable as exc:
+                    self._log(job, f"Offline drafts unavailable, so AI translates every line. {exc}")
+                    self._update(job, mode="all")
+                    translated = self._translate(job, run, cues, ocr, cancel, config)
+            else:
+                translated = self._translate(job, run, cues, ocr, cancel, config)
             suffix = job["target"] if job["target"] != job["source"] else f"{job['target']}.translated"
             self._write_output(job, "translated", f"{video.stem}.{suffix}.srt", srt_text(cues, translated))
         if job["ocr"]:
@@ -447,9 +559,12 @@ class Jobs:
                 saved = read_json(checkpoint)
                 rows = validate_translation(json.dumps(saved), batch)
             else:
+                before, after = cues[max(0, start - 3):start], cues[start + len(batch):start + len(batch) + 3]
                 rows, used = self._request_batch(
-                    job, index + 1, batch, cues[max(0, start - 3):start], cues[start + len(batch):start + len(batch) + 3],
-                    ocr, config, run, cli_dir, preferred,
+                    job, index + 1, batch, lambda correction, batch=batch, before=before, after=after: batch_prompt(
+                        batch, before, after, job["names"], job["source"], job["target"], ocr, correction,
+                        translation_notes=job.get("translation_notes", "")),
+                    config, run, cli_dir, preferred, cancel,
                 )
                 preferred = used
                 save_json(checkpoint, rows)
@@ -458,7 +573,80 @@ class Jobs:
         self._update(job, flags=flags)
         return result
 
-    def _request_batch(self, job, index, batch, before, after, ocr, config, run, cli_dir, preferred):
+    def _translate_review(self, job, run, cues, ocr, cancel, config):
+        """Draft every line offline, then send only the lines that look wrong to the AI."""
+        folder = self.path(job)
+        cli_dir = folder / "cli"
+        cli_dir.mkdir(exist_ok=True)
+        drafts_path, flags_path = folder / "drafts.json", folder / "review-flags.json"
+        source = job["source"]
+        if drafts_path.exists():
+            saved = read_json(drafts_path)
+            drafts, backs = {int(key): value for key, value in saved["drafts"].items()}, saved["backs"]
+        else:
+            def downloading(received, total, pair):
+                mib = 1024 ** 2
+                self._progress(job, "translate", received, total or 1,
+                               f"Downloading the offline {pair} model: {received / mib:,.0f} of {total / mib:,.0f} MiB")
+
+            self._progress(job, "translate", 0, 1, "Preparing the offline translator")
+            self.local.ensure(source, job["target"], downloading, cancel)
+            self.local.ensure(job["target"], source, downloading, cancel)
+            drafts, backs = {}, []
+            step = 120
+            for start in range(0, len(cues), step):
+                if cancel.is_set():
+                    raise Paused()
+                chunk = cues[start:start + step]
+                self._progress(job, "translate", start, len(cues), f"Drafting lines offline: {start:,} of {len(cues):,}")
+                texts = self.local.translate([cue["text"] for cue in chunk], source, job["target"])
+                backs.extend(self.local.translate(texts, job["target"], source))
+                drafts.update({cue["id"]: text for cue, text in zip(chunk, texts, strict=True)})
+            save_json(drafts_path, {"drafts": drafts, "backs": backs})
+        if flags_path.exists():
+            flags = {int(key): value for key, value in read_json(flags_path).items()}
+        else:
+            flags = review_flags(cues, [drafts[cue["id"]] for cue in cues], backs, job["names"], source, job["target"])
+            save_json(flags_path, flags)
+            self._log(job, f"Offline drafts done. {len(flags):,} of {len(cues):,} lines need an AI check.")
+        self._update(job, reviewed={"total": len(cues), "flagged": len(flags)})
+
+        flagged = [cue for cue in cues if cue["id"] in flags]
+        position = {cue["id"]: index for index, cue in enumerate(cues)}
+        final = dict(drafts)
+        total = (len(flagged) + REVIEW_SIZE - 1) // REVIEW_SIZE
+        preferred = job["provider"]
+        for index, start in enumerate(range(0, len(flagged), REVIEW_SIZE)):
+            if cancel.is_set():
+                raise Paused()
+            batch = flagged[start:start + REVIEW_SIZE]
+            checkpoint = folder / f"review-{index + 1:05}.json"
+            self._progress(job, "translate", index, total, f"AI check {index + 1} of {total}: {len(batch)} flagged lines")
+            if checkpoint.exists():
+                rows = validate_translation(json.dumps(read_json(checkpoint)), batch)
+            else:
+                first, last = position[batch[0]["id"]], position[batch[-1]["id"]]
+                before = [{"id": cue["id"], "text": cue["text"], "draft": drafts[cue["id"]]} for cue in cues[max(0, first - 3):first]]
+                after = [{"id": cue["id"], "text": cue["text"], "draft": drafts[cue["id"]]} for cue in cues[last + 1:last + 4]]
+                rows, preferred = self._request_batch(
+                    job, index + 1, batch, lambda correction, batch=batch, before=before, after=after: review_prompt(
+                        batch, drafts, flags, before, after, job["names"], source, job["target"], ocr, correction,
+                        translation_notes=job.get("translation_notes", "")),
+                    config, run, cli_dir, preferred, cancel,
+                )
+                save_json(checkpoint, rows)
+            final.update({row["id"]: row["text"] for row in rows})
+        if total:
+            self._progress(job, "translate", total, total, f"AI checked {len(flagged):,} lines")
+
+        # Store the result in the same batch files as full AI translation, so review and editing work alike.
+        rows_all = [{"id": cue["id"], "text": final[cue["id"]]} for cue in cues]
+        for index, start in enumerate(range(0, len(cues), CHUNK_SIZE)):
+            save_json(folder / f"batch-{index + 1:05}.json", rows_all[start:start + CHUNK_SIZE])
+        self._update(job, flags=name_warnings(cues, rows_all, job["names"], job["target"]))
+        return final
+
+    def _request_batch(self, job, index, batch, make_prompt, config, run, cli_dir, preferred, cancel):
         fallback = job["fallback"]
         providers_to_try = [preferred]
         if fallback and fallback != preferred:
@@ -466,16 +654,20 @@ class Jobs:
         for provider in providers_to_try:
             model = job["model"] if provider == job["provider"] else job["fallback_model"]
             correction = ""
-            for retry in range(2):
-                prompt = batch_prompt(batch, before, after, job["names"], job["source"], job["target"], ocr, correction,
-                                      translation_notes=job.get("translation_notes", ""))
+            waits = 0
+            retry = 0
+            while retry < 2:
+                prompt = make_prompt(correction)
                 started = time.monotonic()
                 usage = {}
                 status = "failed"
                 error = None
                 self._log(job, f"{provider} started batch {index}" + (" (repair)" if retry else ""))
                 try:
-                    answer, usage = providers.translate(provider, prompt, model, config["custom_command"], run, cli_dir, timeout=240)
+                    answer, usage = providers.translate(
+                        provider, prompt, model, config["custom_command"], run, cli_dir,
+                        timeout=900 if provider == "t3code" else 240, project=self.root,
+                    )
                     rows = validate_translation(answer, batch)
                     status = "ok"
                     return rows, provider
@@ -497,6 +689,14 @@ class Jobs:
                     }
                     self._update(job, attempts=[*job["attempts"], attempt])
                 self._log(job, f"{provider} batch {index}: {error}")
+                if not correction and waits < 3 and re.search(r"\b429\b|rate.?limit|too many requests", error or "", re.I):
+                    waits += 1
+                    delay = 60 * waits
+                    self._progress(job, "translate", job["done"], job["total"], f"{provider} is rate limited. Waiting {delay} s before retrying")
+                    if cancel.wait(delay):
+                        raise Paused()
+                    continue
                 if not correction:
                     break
+                retry += 1
         raise RuntimeError(f"Batch {index} stopped. {error} Resume with the same CLI after it recovers or select another CLI.")

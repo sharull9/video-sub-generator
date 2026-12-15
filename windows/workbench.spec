@@ -8,10 +8,10 @@ whisper = Path(os.environ["SUBTITLE_BUILD_WHISPER_DIR"])
 ffmpeg = Path(os.environ["SUBTITLE_BUILD_FFMPEG_DIR"])
 notices = Path(os.environ["SUBTITLE_BUILD_NOTICES"])
 binaries = []
-datas = [(str(root / "web"), "web")]
+datas = [(str(root / "web"), "web"), (str(root / "brand"), "brand")]
 datas.extend([(str(notices), "licenses"), (str(root / "README.md"), ".")])
 hidden = []
-for package in ("rapidocr", "onnxruntime"):
+for package in ("rapidocr", "onnxruntime", "ctranslate2", "sentencepiece"):
     package_data, package_binaries, package_modules = collect_all(package)
     datas.extend(package_data)
     binaries.extend(package_binaries)
@@ -36,7 +36,7 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 app = EXE(
-    pyz, a.scripts, [], exclude_binaries=True, name="Subtitle Workbench",
+    pyz, a.scripts, [], exclude_binaries=True, name="Subtitle Workbench", icon=str(root / "brand" / "app.ico"),
     console=False, upx=False, disable_windowed_traceback=False,
 )
 worker = EXE(

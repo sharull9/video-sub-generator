@@ -14,6 +14,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+SetupIconFile=..\brand\app.ico
 UninstallDisplayIcon={app}\Subtitle Workbench.exe
 OutputDir=..\dist\installer
 OutputBaseFilename=Subtitle-Workbench-{#AppVersion}-Windows-x64-Setup

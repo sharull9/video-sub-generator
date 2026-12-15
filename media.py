@@ -63,8 +63,16 @@ def _default_run(
                 on_line(line)
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or f"exit code {completed.returncode}").strip()
-        raise RuntimeError(f"{Path(args[0]).name} exited with code {completed.returncode}. {detail[-2000:]}")
+        raise RuntimeError(f"{Path(args[0]).name} exited with code {completed.returncode}. {failure_lines(detail)}")
     return completed.stdout
+
+
+def failure_lines(detail, limit=2000):
+    """The lines that say what went wrong, not the usage text some tools print after them."""
+    lines = [line.strip() for line in detail.splitlines() if line.strip()]
+    marked = [line for line in lines if re.match(r"(?i)^(error|fatal|failed|exception)\b|^\S+: error", line)
+              or re.search(r"(?i)\b(not found|no such file|cannot open|failed to)\b", line)]
+    return "\n".join(marked[:6]) if marked else detail[-limit:]
 
 
 def _invoke_run(

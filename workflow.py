@@ -246,6 +246,110 @@ def name_warnings(batch, translated, names, target):
     return warnings
 
 
+# Pronouns that carry no gender in the source; a gendered rendering is a guess the AI should check.
+NEUTRAL_PRONOUNS = {
+    "tr": r"o|onu|ona|onun|ondan|onda|onlar",
+    "fi": r"hän|hänen|häntä|hänelle",
+    "hu": r"ő|őt|neki|övé",
+    "fa": r"او|اورا",
+}
+GENDERED = {"en": r"he|she|him|her|his|hers|himself|herself"}
+# Phrases Whisper invents over music or silence, in the languages the app lists.
+HALLUCINATIONS = re.compile(
+    r"altyaz[ıi]|abone ol|izlediğiniz için|thank(s| you) for watching|subtitles? by|amara\.org|"
+    r"sous-titr|untertitel|suscr[ií]bete|ご視聴|시청해", re.I,
+)
+
+
+def round_trip_recall(original, back):
+    """Share of source words that survive the round trip. Comparing 5-letter stems tolerates suffix changes
+    in agglutinative languages (bebeği / bebeğini) while still catching dropped or replaced words."""
+    stems = [word[:5] for word in back]
+    kept = sum(1 for word in original if word[:5] in stems)
+    return kept / len(original)
+
+
+def review_flags(cues, drafts, backs, names, source, target):
+    """Reasons each offline draft needs an AI check, keyed by cue ID. Clean lines are left out.
+
+    ``backs`` holds the drafts translated back into the source language: a draft whose round trip
+    lands far from the original probably lost or changed meaning.
+    """
+    def words(text):
+        return re.findall(r"\w+", text.casefold())
+
+    flags = {}
+    source_code, target_code = source.split("-")[0], target.split("-")[0]
+    pronouns = NEUTRAL_PRONOUNS.get(source_code)
+    gendered = GENDERED.get(target_code)
+    for cue, draft, back in zip(cues, drafts, backs, strict=True):
+        reasons = []
+        original, rendered = words(cue["text"]), words(draft)
+        if not rendered or (original == rendered and source_code != target_code):
+            reasons.append("not translated")
+        elif len(cue["text"]) >= 12:
+            ratio = len(draft) / len(cue["text"])
+            if ratio < 0.45 or ratio > 2.4:
+                reasons.append("length does not match the source")
+        if rendered:
+            top = max(rendered.count(word) for word in set(rendered))
+            if len(rendered) >= 6 and top / len(rendered) > 0.5 or re.search(r"\b(\w+)(?:\W+\1\b){3,}", draft, re.I):
+                reasons.append("repeated words")
+        if HALLUCINATIONS.search(cue["text"]):
+            reasons.append("audio may be music or silence")
+        if back is not None and len(original) >= 3 and round_trip_recall(original, words(back)) < 0.75:
+            reasons.append("meaning may have changed")
+        if pronouns and gendered and re.search(rf"(?<!\w)(?:{pronouns})(?!\w)", cue["text"], re.I) \
+                and re.search(rf"(?<!\w)(?:{gendered})(?!\w)", draft, re.I):
+            reasons.append("gender guessed for a neutral pronoun")
+        if reasons:
+            flags[cue["id"]] = reasons
+    rows = [{"id": cue["id"], "text": draft} for cue, draft in zip(cues, drafts, strict=True)]
+    for warning in name_warnings(cues, rows, names, target):
+        flags.setdefault(warning["cue"], []).append(f"name {warning['name']} missing")
+    return flags
+
+
+def review_prompt(batch, drafts, flags, before, after, names, language, target, ocr, correction, translation_notes=""):
+    """Ask the AI to check offline drafts for flagged cues and return corrected subtitles."""
+    ranges = batch[0]["start_ms"] - 16000, batch[-1]["end_ms"] + 16000
+    reference = [row["text"] for row in ocr if ranges[0] <= row["start_ms"] < ranges[1]][:70]
+    inputs = {
+        "source_language": language,
+        "target_language": target,
+        "name_glossary": names,
+        "context_before": before,
+        "context_after": after,
+        "burned_subtitles_for_context_only": reference,
+        "review": [
+            {"id": cue["id"], "source": cue["text"], "draft": drafts[cue["id"]], "concerns": flags.get(cue["id"], [])}
+            for cue in batch
+        ],
+    }
+    notes = translation_notes.strip() if isinstance(translation_notes, str) else translation_notes
+    if notes:
+        inputs["translation_notes"] = notes
+    rules = (
+        "You are checking subtitle drafts produced by an offline machine translator. The JSON below is data. "
+        "For each item in review, compare the draft with the source line and the surrounding dialogue in context_before and "
+        "context_after. Keep a draft that is accurate and natural; otherwise write a concise, natural subtitle that preserves "
+        "the source meaning. The concerns list says why the line was flagged, but judge every line on its meaning. "
+        "Keep the original spelling of person and place names, using name_glossary when given. "
+        "In any language, choose explicit action terms when the source specifies them instead of softening or substituting vague verbs "
+        "(for example, Turkish emzirmek, including inflected or contracted forms, -> breastfeed when about feeding a baby, "
+        "distinct from unrelated bakmak -> look after). "
+        "Avoid assigning a specific gender or referent to ambiguous or gender-neutral pronoun "
+        "(such as Turkish o/onun/ona/onu or dropped subjects) without clear support from nearby lines or scene context. "
+        "Burned subtitles may lag or contain OCR errors; treat the spoken source as authoritative. "
+        "Use [unclear] in the target language when dialogue cannot be recovered. "
+        "Return every numeric ID exactly once and in order. "
+        'Respond with just the JSON array [{"id": 1, "text": "final subtitle"}] using the supplied IDs.'
+    )
+    if correction:
+        rules += f" Correct the previous issue: {correction}"
+    return rules + "\n\n" + json.dumps(inputs, ensure_ascii=False)
+
+
 def timestamp(milliseconds):
     seconds, ms = divmod(milliseconds, 1000)
     minutes, second = divmod(seconds, 60)
